@@ -40,6 +40,12 @@ export function NavBar() {
           >
             Home
           </Link>
+          <Link
+            to="/how-cryptics-work"
+            className="text-text-secondary no-underline font-medium hover:text-primary transition-colors"
+          >
+            How Cryptics Work
+          </Link>
           {user?.isAdmin && (
             <Link
               to="/admin"
@@ -138,6 +144,13 @@ export function NavBar() {
                 className="px-4 py-3 text-text no-underline hover:bg-input-bg transition-colors"
               >
                 Home
+              </Link>
+              <Link
+                to="/how-cryptics-work"
+                onClick={() => setIsMenuOpen(false)}
+                className="px-4 py-3 text-text no-underline hover:bg-input-bg transition-colors"
+              >
+                How Cryptics Work
               </Link>
               {user?.isAdmin && (
                 <Link

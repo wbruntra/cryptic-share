@@ -10,6 +10,7 @@ import { SessionListPage } from './pages/SessionListPage'
 import { MissingCluesPage } from './pages/MissingCluesPage'
 import { BatchExplanationsPage } from './pages/BatchExplanationsPage'
 import { EditPuzzleClues } from './pages/EditPuzzleClues'
+import { HowCrypticsWorkPage } from './pages/HowCrypticsWorkPage'
 import { WordplayDemoPage } from './pages/WordplayDemoPage'
 import { ParsewordsTestPage } from './pages/ParsewordsTestPage'
 import { ParsewordsAdminPage } from './pages/ParsewordsAdminPage'
@@ -26,6 +27,7 @@ function App() {
       <AuthModal />
       <Routes>
         <Route path="/" element={<HomePage />} />
+        <Route path="/how-cryptics-work" element={<HowCrypticsWorkPage />} />
         <Route path="/admin" element={<AdminDashboard />} />
         <Route path="/admin/sessions" element={<SessionListPage />} />
         <Route path="/admin/reports" element={<ReportManagementPage />} />
