@@ -7,7 +7,11 @@
  *   bun scripts/import-puzzles.ts puzzles-export.json --skip-existing
  *
  * Flags:
- *   --skip-existing   Skip puzzles whose title already exists (default: error)
+ *   --skip-existing   Skip puzzles that already exist (default: error)
+ *   --update-existing Overwrite puzzles that already exist (keeps their local id)
+ *
+ * Existing puzzles are matched on (book, puzzle_number) when both are set,
+ * otherwise on title.
  *   --dry-run         Print what would be imported without writing to the database
  *
  * IDs from the source server are NOT preserved — new IDs are assigned here so
@@ -17,11 +21,12 @@ import db from '../db-knex'
 
 const args = process.argv.slice(2)
 const skipExisting = args.includes('--skip-existing')
+const updateExisting = args.includes('--update-existing')
 const dryRun = args.includes('--dry-run')
 const inputFile = args.find((a) => !a.startsWith('--'))
 
 if (!inputFile) {
-  console.error('Usage: bun scripts/import-puzzles.ts <export.json> [--skip-existing] [--dry-run]')
+  console.error('Usage: bun scripts/import-puzzles.ts <export.json> [--skip-existing|--update-existing] [--dry-run]')
   process.exit(1)
 }
 
@@ -49,17 +54,33 @@ async function run() {
     const oldId = puzzle.id as number
     const title = puzzle.title as string
 
-    // Check for existing puzzle with same title
-    const existing = await db('puzzles').where('title', title).first()
+    // Check for an existing puzzle: (book, puzzle_number) if available, else title
+    const book = puzzle.book as string | null
+    const puzzleNumber = puzzle.puzzle_number as number | null
+    const existing =
+      book != null && puzzleNumber != null
+        ? await db('puzzles').where({ book, puzzle_number: puzzleNumber }).first()
+        : await db('puzzles').where('title', title).first()
     if (existing) {
+      if (updateExisting) {
+        const { id: _oid, ...updateData } = puzzle
+        if (dryRun) {
+          console.log(`  [dry-run] Would update puzzle "${title}" (id=${existing.id})`)
+        } else {
+          await db('puzzles').where('id', existing.id).update(updateData)
+          console.log(`  Updated puzzle "${title}" (id=${existing.id})`)
+        }
+        idMap.set(oldId, existing.id)
+        continue
+      }
       if (skipExisting) {
         console.log(`  Skipping puzzle "${title}" (already exists with id=${existing.id})`)
         idMap.set(oldId, existing.id)
         continue
       } else {
         console.error(
-          `Puzzle with title "${title}" already exists (id=${existing.id}). ` +
-            'Use --skip-existing to skip duplicates.',
+          `Puzzle "${title}" (book ${book}, #${puzzleNumber}) already exists (id=${existing.id}). ` +
+            'Use --skip-existing or --update-existing.',
         )
         process.exit(1)
       }

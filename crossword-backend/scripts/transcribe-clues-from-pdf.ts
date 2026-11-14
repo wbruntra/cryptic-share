@@ -194,7 +194,8 @@ async function main() {
 
     const book = argv.book ?? '4'
     const dryRun = argv['dry-run'] ?? false
-    const publish = !argv['no-publish']
+    // minimist parses `--no-publish` as `publish: false`, so check both spellings
+    const publish = argv.publish !== false && !argv['no-publish']
     const explicitStart = argv.start ? Number(argv.start) : null
     const useOpenRouter = argv.openrouter ?? true
     const modelOverride = argv.model as string | undefined
