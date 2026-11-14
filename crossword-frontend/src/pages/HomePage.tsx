@@ -8,6 +8,7 @@ import { MiniGrid } from '../components/MiniGrid'
 
 import { getLocalSessions, saveLocalSession, getAnonymousId } from '../utils/sessionManager'
 import type { LocalSession } from '../utils/sessionManager'
+import { getLastFinished } from '../utils/progressTracker'
 
 type PuzzleStatus = 'complete' | 'in-progress' | null
 
@@ -36,6 +37,31 @@ interface StripItem {
 interface HomeData {
   hero: HeroData | null
   strip: StripItem[]
+}
+
+/**
+ * Pick the puzzle to suggest next: the first unstarted puzzle after the one the user last
+ * finished (puzzles arrive sorted by book, then number), wrapping back to the start if
+ * nothing later is left. With no recorded bookmark, fall back to the furthest completed puzzle.
+ */
+function pickNextUnstarted(
+  puzzles: PuzzleSummary[],
+  isStarted: (puzzleId: number) => boolean,
+  isComplete: (puzzleId: number) => boolean,
+): PuzzleSummary | undefined {
+  const lastFinishedId = getLastFinished()?.puzzleId
+  let bookmark = puzzles.findIndex((p) => p.id === lastFinishedId)
+  if (bookmark < 0) {
+    for (let i = puzzles.length - 1; i >= 0; i--) {
+      if (isComplete(puzzles[i].id)) {
+        bookmark = i
+        break
+      }
+    }
+  }
+  return (
+    puzzles.slice(bookmark + 1).find((p) => !isStarted(p.id)) ?? puzzles.find((p) => !isStarted(p.id))
+  )
 }
 
 function computeHomeData({
@@ -75,7 +101,11 @@ function computeHomeData({
       }
     }
 
-    const unstarted = puzzles.find((p) => !sessions.some((s) => s.puzzle_id === p.id))
+    const unstarted = pickNextUnstarted(
+      puzzles,
+      (id) => sessions.some((s) => s.puzzle_id === id),
+      (id) => sessions.some((s) => s.puzzle_id === id && s.is_complete),
+    )
     if (unstarted) {
       return { hero: { kind: 'new', puzzleId: unstarted.id, title: unstarted.title, isOwn: true }, strip: [] }
     }

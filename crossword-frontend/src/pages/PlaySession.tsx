@@ -12,6 +12,7 @@ import { usePuzzleInput } from '@/hooks/usePuzzleInput'
 import { useCursorSelection } from '@/hooks/useCursorSelection'
 import { useAnswerChecker } from '@/hooks/useAnswerChecker'
 import { setNickname } from '@/utils/sessionManager'
+import { saveLastFinished } from '@/utils/progressTracker'
 import { GameConnectionProvider, useGameConnection } from '@/context/GameConnectionContext'
 import { setPuzzleComplete, updateCell } from '@/store/slices/puzzleSlice'
 import { getCellsForClue } from '@/utils/lockCells'
@@ -23,6 +24,7 @@ const selectIsLoading = (state: RootState) => state.puzzle.isLoading
 const selectError = (state: RootState) => state.puzzle.error
 const selectGrid = (state: RootState) => state.puzzle.grid
 const selectPuzzleComplete = (state: RootState) => state.puzzle.puzzleComplete
+const selectPuzzleId = (state: RootState) => state.puzzle.puzzleId
 
 // Inner component rendered inside GameConnectionProvider so hooks that call
 // useGameConnection() (e.g. useAnswerChecker → sendAnswerFeedback) get the
@@ -48,6 +50,21 @@ function PlaySessionInner({ sessionId }: { sessionId: string | undefined }) {
   const showCongratsModal = puzzleComplete && !congratsDismissed
 
   const hasFiredConfettiRef = useRef(false)
+
+  // Save the user's place: remember the puzzle when it becomes complete during this visit.
+  // Reopening a puzzle that was already finished must not move the bookmark backwards.
+  const puzzleId = useSelector(selectPuzzleId)
+  const wasCompleteOnLoadRef = useRef<boolean | null>(null)
+  useEffect(() => {
+    if (!isLoading && wasCompleteOnLoadRef.current === null) {
+      wasCompleteOnLoadRef.current = puzzleComplete
+    }
+  }, [isLoading, puzzleComplete])
+  useEffect(() => {
+    if (puzzleComplete && wasCompleteOnLoadRef.current === false && puzzleId != null) {
+      saveLastFinished(puzzleId)
+    }
+  }, [puzzleComplete, puzzleId])
 
   // Fire confetti when puzzle becomes complete (local or remote trigger)
   useEffect(() => {
