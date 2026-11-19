@@ -187,9 +187,15 @@ const puzzleSlice = createSlice({
       state.cursor = action.payload
     },
     toggleDirection: (state) => {
-      if (state.cursor) {
-        state.cursor.direction = state.cursor.direction === 'across' ? 'down' : 'across'
-      }
+      if (!state.cursor) return
+      const { r, c } = state.cursor
+      const playable = (rr: number, cc: number) =>
+        rr >= 0 && rr < state.grid.length && cc >= 0 && cc < state.grid[0].length && state.grid[rr][cc] !== 'B'
+      // Only toggle when the cell is part of both an across and a down word
+      const isHorizontal = playable(r, c - 1) || playable(r, c + 1)
+      const isVertical = playable(r - 1, c) || playable(r + 1, c)
+      if (!isHorizontal || !isVertical) return
+      state.cursor.direction = state.cursor.direction === 'across' ? 'down' : 'across'
     },
     moveCursor: (state, action: PayloadAction<{ direction: Direction; delta: number }>) => {
       if (!state.cursor || state.grid.length === 0) return

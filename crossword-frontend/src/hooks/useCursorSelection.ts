@@ -8,6 +8,26 @@ import type { Direction } from '@/types'
 const selectGrid = (state: RootState) => state.puzzle.grid
 const selectCursor = (state: RootState) => state.puzzle.cursor
 
+/**
+ * Direction to use when the player clicks a different cell.
+ * - A cell that only belongs to an across word (or only a down word) forces that direction.
+ * - A cell that could be either keeps the direction the player was already using
+ *   (across when there is no previous direction). Clicking the same cell again toggles.
+ */
+export function chooseDirectionForCell(
+  isPlayable: (r: number, c: number) => boolean,
+  r: number,
+  c: number,
+  previous: Direction | undefined,
+): Direction {
+  const isHorizontal = isPlayable(r, c - 1) || isPlayable(r, c + 1)
+  const isVertical = isPlayable(r - 1, c) || isPlayable(r + 1, c)
+
+  if (isVertical && !isHorizontal) return 'down'
+  if (isHorizontal && !isVertical) return 'across'
+  return previous ?? 'across'
+}
+
 export function useCursorSelection() {
   const dispatch = useDispatch<AppDispatch>()
   const grid = useSelector(selectGrid)
@@ -38,19 +58,7 @@ export function useCursorSelection() {
         return
       }
 
-      // Determine default direction based on neighboring cells
-      const hasLeft = isPlayable(r, c - 1)
-      const hasRight = isPlayable(r, c + 1)
-      const hasUp = isPlayable(r - 1, c)
-      const hasDown = isPlayable(r + 1, c)
-
-      const isHorizontal = hasLeft || hasRight
-      const isVertical = hasUp || hasDown
-
-      let direction: Direction = 'across'
-      if (isVertical && !isHorizontal) direction = 'down'
-      else if (!isVertical && isHorizontal) direction = 'across'
-      // If both directions possible, default to across
+      const direction = chooseDirectionForCell(isPlayable, r, c, currentCursor?.direction)
 
       dispatch(setCursor({ r, c, direction }))
     },
