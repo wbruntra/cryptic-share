@@ -3,23 +3,40 @@ import { useEffect, useState } from 'react'
 import { LuBell, LuBellOff, LuSun, LuMoon, LuMenu, LuX } from 'react-icons/lu'
 import { useAuth } from '../context/AuthContext'
 import { usePushNotifications } from '../hooks/usePushNotifications'
+import {
+  applyTheme,
+  getStoredTheme,
+  getSystemTheme,
+  resolveTheme,
+  storeTheme,
+  type Theme,
+} from '../utils/theme'
 
 export function NavBar() {
-  const [theme, setTheme] = useState(() => {
-    return localStorage.getItem('theme') || 'dark'
-  })
+  const [theme, setTheme] = useState<Theme>(resolveTheme)
   const [isMenuOpen, setIsMenuOpen] = useState(false)
   const [isNotifPopoverOpen, setIsNotifPopoverOpen] = useState(false)
   const { user, logout, openAuthModal } = useAuth()
   const { isSupported, isSubscribed, isLoading, subscribe, unsubscribe } = usePushNotifications()
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme)
-    localStorage.setItem('theme', theme)
+    applyTheme(theme)
   }, [theme])
 
+  // Until the player picks a theme with the toggle, follow the device setting live
+  useEffect(() => {
+    const query = window.matchMedia('(prefers-color-scheme: dark)')
+    const onChange = () => {
+      if (!getStoredTheme()) setTheme(getSystemTheme())
+    }
+    query.addEventListener('change', onChange)
+    return () => query.removeEventListener('change', onChange)
+  }, [])
+
   const toggleTheme = () => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
+    const next: Theme = theme === 'dark' ? 'light' : 'dark'
+    storeTheme(next)
+    setTheme(next)
   }
 
   return (

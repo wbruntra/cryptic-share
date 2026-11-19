@@ -1,5 +1,9 @@
 @import 'tailwindcss';
 
+/* Tailwind's dark: variant follows the same data-theme attribute as the CSS variables below
+   (set by the inline script in index.html and NavBar), not the OS media query. */
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
 /* Define custom theme colors using Tailwind v4 @theme directive */
 @theme {
   /* Light mode base colors */
@@ -53,27 +57,8 @@
   --app-width: 100vw;
 }
 
-/* Dark mode overrides using media query (for system preference) */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) {
-    color-scheme: dark;
-    --color-bg: #0f172a;
-    --color-surface: #1e293b;
-    --color-text: #f1f5f9;
-    --color-text-secondary: #94a3b8;
-    --color-border: #334155;
-    --color-primary: #3b82f6;
-    --color-primary-hover: #60a5fa;
-    --color-active-word: #1e3a8a;
-    --color-selection: #854d0e;
-    --color-input-bg: #334155;
-    --color-changed-cell: rgba(190, 18, 60, 0.2);
-    --color-text-changed: #fce7f3; /* pink-100 */
-    --color-grid-border: #64748b;
-  }
-}
-
-/* Manual dark theme override (takes precedence) */
+/* Dark theme. data-theme is always set before first paint (index.html), defaulting to the
+   device's light/dark setting when the player hasn't chosen one. */
 :root[data-theme='dark'] {
   color-scheme: dark;
   --color-bg: #0f172a;
@@ -91,7 +76,7 @@
   --color-grid-border: #64748b;
 }
 
-/* Manual light theme override (takes precedence) */
+/* Light theme (also the :root defaults above) */
 :root[data-theme='light'] {
   color-scheme: light;
   --color-bg: #f8f9fa;
