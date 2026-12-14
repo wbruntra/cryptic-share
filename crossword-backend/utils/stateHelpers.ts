@@ -1,11 +1,13 @@
 export // Set a character at position in a row string
 function setCharAt(str: string, index: number, char: string): string {
+  if (index < 0) return str
+  const singleChar = char.length > 0 ? char[0]! : ' '
   // Ensure the string is long enough, pad with spaces if needed
   let paddedStr = str
   if (paddedStr.length <= index) {
     paddedStr = paddedStr.padEnd(index + 1, ' ')
   }
-  return paddedStr.substring(0, index) + char + paddedStr.substring(index + 1)
+  return paddedStr.substring(0, index) + singleChar + paddedStr.substring(index + 1)
 }
 
 // Get a character (handling undefined/out of bounds)

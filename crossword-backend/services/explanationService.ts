@@ -1,4 +1,4 @@
-import db from '../db-knex'
+import { db } from '../kysely/db'
 import { explainCrypticClue, type ClueLookup } from '../utils/openrouter'
 import { assertValidExplanation } from '../utils/validateExplanation'
 import { OPENROUTER_MODELS } from '../config'
@@ -97,17 +97,6 @@ interface OldClueExplanation {
   full_explanation?: string
 }
 
-interface StoredExplanation {
-  id: number
-  puzzle_id: number
-  clue_number: number
-  direction: string
-  clue_text: string
-  answer: string
-  explanation_json: string
-  created_at: string
-}
-
 const extractInnerExplanationForStorage = (
   data: StoredClueExplanation | FlatClueExplanation,
 ): FlatClueExplanation => {
@@ -159,13 +148,13 @@ export class ExplanationService {
     clueNumber: number,
     direction: string,
   ): Promise<FlatClueExplanation | null> {
-    const row = await db<StoredExplanation>('clue_explanations')
-      .where({
-        puzzle_id: puzzleId,
-        clue_number: clueNumber,
-        direction: direction,
-      })
-      .first()
+    const row = await db
+      .selectFrom('clue_explanations')
+      .select('explanation_json')
+      .where('puzzle_id', '=', puzzleId)
+      .where('clue_number', '=', clueNumber)
+      .where('direction', '=', direction)
+      .executeTakeFirst()
 
     if (!row) {
       return null
@@ -193,8 +182,9 @@ export class ExplanationService {
     // Validate the explanation before saving
     assertValidExplanation(explanationToStore)
 
-    await db('clue_explanations')
-      .insert({
+    await db
+      .insertInto('clue_explanations')
+      .values({
         puzzle_id: puzzleId,
         clue_number: clueNumber,
         direction: direction,
@@ -202,8 +192,15 @@ export class ExplanationService {
         answer: answer,
         explanation_json: JSON.stringify(explanationToStore),
       })
-      .onConflict(['puzzle_id', 'clue_number', 'direction'])
-      .merge() // Update existing record on conflict
+      // Update the existing record on conflict
+      .onConflict((oc) =>
+        oc.columns(['puzzle_id', 'clue_number', 'direction']).doUpdateSet((eb) => ({
+          clue_text: eb.ref('excluded.clue_text'),
+          answer: eb.ref('excluded.answer'),
+          explanation_json: eb.ref('excluded.explanation_json'),
+        })),
+      )
+      .execute()
   }
 
   /**

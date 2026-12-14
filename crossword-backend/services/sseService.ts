@@ -18,6 +18,7 @@ export class SSEService {
   private static sessions = new Map<string, Set<SSEClient>>()
   // Map of socketId (generated) -> client
   private static clients = new Map<string, SSEClient>()
+  private static heartbeatTimer: ReturnType<typeof setInterval> | null = null
 
   /**
    * Add a new client to a session
@@ -130,7 +131,8 @@ export class SSEService {
    * Should be called once at startup
    */
   static startHeartbeat(intervalMs = 15000): void {
-    setInterval(() => {
+    if (this.heartbeatTimer) return
+    this.heartbeatTimer = setInterval(() => {
       const now = new Date().toISOString()
       const deadClients: string[] = []
 
@@ -145,5 +147,12 @@ export class SSEService {
       // Clean up dead clients discovered during heartbeat
       deadClients.forEach((id) => this.removeClient(id))
     }, intervalMs)
+  }
+
+  static stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
   }
 }

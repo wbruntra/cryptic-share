@@ -1,9 +1,15 @@
 import crypto from 'crypto'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
-import { requireAdmin, type AuthUser } from '../hono-middleware/auth'
-import db from '../db-knex'
+import { adminMiddleware, type AuthUser } from '../hono-middleware/auth'
+import { sql } from 'kysely'
+import { db } from '../kysely/db'
+
+// Same text format Knex's db.fn.now() wrote, e.g. "2026-01-20 18:54:24"
+const now = () => sql<string>`CURRENT_TIMESTAMP`
 import { regenerateCrypticClueExplanation } from '../utils/openrouter'
+import { buildExplanationRequestBody } from '../utils/openai'
+import { rot13 } from '../utils/answerChecker'
 import { OPENROUTER_MODELS } from '../config'
 import OpenAI from 'openai'
 
@@ -11,49 +17,29 @@ type Variables = { user: AuthUser | null }
 
 const adminExplanations = new Hono<{ Variables: Variables }>()
 
+adminExplanations.use('*', adminMiddleware)
+
 // GET /api/admin/explanations/models
 adminExplanations.get('/models', (c) => {
-  requireAdmin(c)
   return c.json(Object.keys(OPENROUTER_MODELS))
 })
 
-// GET /api/admin/explanations/:puzzleId
-adminExplanations.get('/:puzzleId', async (c) => {
-  requireAdmin(c)
-  const puzzleId = c.req.param('puzzleId')
-
-  try {
-    const explanations = await db('clue_explanations')
-      .where('clue_explanations.puzzle_id', puzzleId)
-      .select(
-        'clue_explanations.*',
-        db.raw(
-          '(SELECT COUNT(*) FROM explanation_reports WHERE explanation_reports.puzzle_id = clue_explanations.puzzle_id AND explanation_reports.clue_number = clue_explanations.clue_number AND explanation_reports.direction = clue_explanations.direction AND explanation_reports.explanation_updated = 0) as pending_reports',
-        ),
-      )
-      .orderBy(['clue_number', 'direction'])
-
-    return c.json(explanations)
-  } catch (error) {
-    console.error('Error fetching explanations:', error)
-    throw new HTTPException(500, { message: 'Failed to fetch explanations' })
-  }
-})
-
-// GET /api/admin/reports
+// GET /api/admin/explanations/reports (also proxied from /api/admin/reports)
 adminExplanations.get('/reports', async (c) => {
-  requireAdmin(c)
-
   try {
-    const reports = await db('explanation_reports')
-      .join('clue_explanations', function () {
-        this.on('explanation_reports.puzzle_id', '=', 'clue_explanations.puzzle_id')
-          .andOn('explanation_reports.clue_number', '=', 'clue_explanations.clue_number')
-          .andOn('explanation_reports.direction', '=', 'clue_explanations.direction')
-      })
-      .where('explanation_reports.explanation_updated', 0)
-      .select('explanation_reports.*', 'clue_explanations.answer', 'clue_explanations.clue_text')
+    const reports = await db
+      .selectFrom('explanation_reports')
+      .innerJoin('clue_explanations', (join) =>
+        join
+          .onRef('explanation_reports.puzzle_id', '=', 'clue_explanations.puzzle_id')
+          .onRef('explanation_reports.clue_number', '=', 'clue_explanations.clue_number')
+          .onRef('explanation_reports.direction', '=', 'clue_explanations.direction'),
+      )
+      .where('explanation_reports.explanation_updated', '=', 0)
+      .selectAll('explanation_reports')
+      .select(['clue_explanations.answer', 'clue_explanations.clue_text'])
       .orderBy('explanation_reports.reported_at', 'desc')
+      .execute()
 
     return c.json(reports)
   } catch (error) {
@@ -67,7 +53,11 @@ adminExplanations.get('/regenerate/:requestId', async (c) => {
   const requestId = c.req.param('requestId')
 
   try {
-    const record = await db('explanation_regenerations').where({ request_id: requestId }).first()
+    const record = await db
+      .selectFrom('explanation_regenerations')
+      .selectAll()
+      .where('request_id', '=', requestId)
+      .executeTakeFirst()
 
     if (!record) {
       throw new HTTPException(404, { message: 'Request not found' })
@@ -116,14 +106,17 @@ adminExplanations.post('/regenerate', async (c) => {
   console.log(`[Regenerate] Request received. RequestID: ${requestId}, model: ${modelSlug ?? 'default'}`)
 
   try {
-    await db('explanation_regenerations').insert({
-      request_id: requestId,
-      clue_text: clue,
-      answer,
-      feedback: feedback || null,
-      previous_explanation_json: previousExplanation ? JSON.stringify(previousExplanation) : null,
-      status: 'pending',
-    })
+    await db
+      .insertInto('explanation_regenerations')
+      .values({
+        request_id: requestId,
+        clue_text: clue,
+        answer,
+        feedback: feedback || null,
+        previous_explanation_json: previousExplanation ? JSON.stringify(previousExplanation) : null,
+        status: 'pending',
+      })
+      .execute()
   } catch (error) {
     console.error('Error recording regeneration request:', error)
   }
@@ -140,13 +133,15 @@ adminExplanations.post('/regenerate', async (c) => {
       })
 
       try {
-        await db('explanation_regenerations')
-          .where({ request_id: requestId })
-          .update({
+        await db
+          .updateTable('explanation_regenerations')
+          .set({
             status: 'success',
             explanation_json: JSON.stringify(newExplanation),
-            updated_at: db.fn.now(),
+            updated_at: now(),
           })
+          .where('request_id', '=', requestId)
+          .execute()
       } catch (updateError) {
         console.error('Error updating regeneration record (success):', updateError)
       }
@@ -155,13 +150,15 @@ adminExplanations.post('/regenerate', async (c) => {
     } catch (error) {
       console.error('Error in async regeneration:', error)
       try {
-        await db('explanation_regenerations')
-          .where({ request_id: requestId })
-          .update({
+        await db
+          .updateTable('explanation_regenerations')
+          .set({
             status: 'error',
             error_message: (error as Error)?.message || 'Failed to regenerate explanation',
-            updated_at: db.fn.now(),
+            updated_at: now(),
           })
+          .where('request_id', '=', requestId)
+          .execute()
       } catch (updateError) {
         console.error('Error updating regeneration record (error):', updateError)
       }
@@ -190,8 +187,9 @@ adminExplanations.post('/save', async (c) => {
   try {
     const explanationToSave = explanation.explanation || explanation
 
-    await db('clue_explanations')
-      .insert({
+    await db
+      .insertInto('clue_explanations')
+      .values({
         puzzle_id: puzzleId,
         clue_number: clueNumber,
         direction: direction,
@@ -199,19 +197,25 @@ adminExplanations.post('/save', async (c) => {
         answer: answer,
         explanation_json: JSON.stringify(explanationToSave),
       })
-      .onConflict(['puzzle_id', 'clue_number', 'direction'])
-      .merge()
+      .onConflict((oc) =>
+        oc.columns(['puzzle_id', 'clue_number', 'direction']).doUpdateSet((eb) => ({
+          clue_text: eb.ref('excluded.clue_text'),
+          answer: eb.ref('excluded.answer'),
+          explanation_json: eb.ref('excluded.explanation_json'),
+        })),
+      )
+      .execute()
 
-    const updatedCount = await db('explanation_reports')
-      .where({
-        puzzle_id: puzzleId,
-        clue_number: clueNumber,
-        direction: direction,
-        explanation_updated: 0,
-      })
-      .update({ explanation_updated: 1 })
+    const updated = await db
+      .updateTable('explanation_reports')
+      .set({ explanation_updated: 1 })
+      .where('puzzle_id', '=', puzzleId)
+      .where('clue_number', '=', clueNumber)
+      .where('direction', '=', direction)
+      .where('explanation_updated', '=', 0)
+      .executeTakeFirst()
 
-    return c.json({ success: true, resolvedReports: updatedCount })
+    return c.json({ success: true, resolvedReports: Number(updated.numUpdatedRows) })
   } catch (error) {
     console.error('Error saving explanation:', error)
     throw new HTTPException(500, { message: 'Failed to save explanation' })
@@ -228,13 +232,16 @@ adminExplanations.post('/reports', async (c) => {
   }
 
   try {
-    await db('explanation_reports').insert({
-      puzzle_id: puzzleId,
-      clue_number: clueNumber,
-      direction: direction,
-      feedback: feedback,
-      explanation_updated: 0,
-    })
+    await db
+      .insertInto('explanation_reports')
+      .values({
+        puzzle_id: puzzleId,
+        clue_number: clueNumber,
+        direction: direction,
+        feedback: feedback,
+        explanation_updated: 0,
+      })
+      .execute()
 
     return c.json({ success: true })
   } catch (error) {
@@ -249,32 +256,50 @@ adminExplanations.post('/reports', async (c) => {
 
 // GET /api/admin/explanations/batches/puzzles
 adminExplanations.get('/batches/puzzles', async (c) => {
-  requireAdmin(c)
   try {
-    const puzzles = await db('puzzles')
-      .select('id', 'title', 'book', 'puzzle_number', 'clues')
-      .orderBy('id', 'desc')
+    const [puzzles, explanationCounts, activeBatches] = await Promise.all([
+      db
+        .selectFrom('puzzles')
+        .select(['id', 'title', 'book', 'puzzle_number', 'clues'])
+        .orderBy('id', 'desc')
+        .execute(),
+      db
+        .selectFrom('clue_explanations')
+        .select((eb) => ['puzzle_id', eb.fn.countAll<number>().as('count')])
+        .groupBy('puzzle_id')
+        .execute(),
+      db
+        .selectFrom('explanation_batches')
+        .select(['puzzle_id', 'batch_id', 'status', 'created_at'])
+        .where('applied_at', 'is', null)
+        .orderBy('created_at', 'desc')
+        .execute(),
+    ])
 
-    const result = []
-    for (const p of puzzles) {
+    const explainedByPuzzle = new Map<number, number>()
+    for (const row of explanationCounts as any[]) {
+      explainedByPuzzle.set(Number(row.puzzle_id), Number(row.count) || 0)
+    }
+
+    const activeBatchByPuzzle = new Map<number, { batch_id: string; status: string; created_at: string }>()
+    for (const batch of activeBatches as any[]) {
+      const pid = Number(batch.puzzle_id)
+      if (!activeBatchByPuzzle.has(pid)) {
+        activeBatchByPuzzle.set(pid, {
+          batch_id: batch.batch_id,
+          status: batch.status,
+          created_at: batch.created_at,
+        })
+      }
+    }
+
+    const result = puzzles.map((p: any) => {
       const cluesObj = JSON.parse(p.clues)
       const totalClues = (cluesObj.across?.length || 0) + (cluesObj.down?.length || 0)
+      const explained = explainedByPuzzle.get(p.id) ?? 0
+      const activeBatch = activeBatchByPuzzle.get(p.id) ?? null
 
-      const explainedCount = await db('clue_explanations')
-        .where('puzzle_id', p.id)
-        .count('* as count')
-        .first()
-
-      const explained = (explainedCount as any)?.count || 0
-
-      // Check if there is an active/pending batch for this puzzle
-      const activeBatch = await db('explanation_batches')
-        .where({ puzzle_id: p.id })
-        .whereNull('applied_at')
-        .orderBy('created_at', 'desc')
-        .first()
-
-      result.push({
+      return {
         id: p.id,
         title: p.title,
         book: p.book,
@@ -282,13 +307,9 @@ adminExplanations.get('/batches/puzzles', async (c) => {
         total_clues: totalClues,
         explained_clues: explained,
         remaining: totalClues - explained,
-        active_batch: activeBatch ? {
-          batch_id: activeBatch.batch_id,
-          status: activeBatch.status,
-          created_at: activeBatch.created_at,
-        } : null
-      })
-    }
+        active_batch: activeBatch,
+      }
+    })
     return c.json(result)
   } catch (error) {
     console.error('Error fetching puzzles batches status:', error)
@@ -298,17 +319,15 @@ adminExplanations.get('/batches/puzzles', async (c) => {
 
 // GET /api/admin/explanations/batches/history
 adminExplanations.get('/batches/history', async (c) => {
-  requireAdmin(c)
   try {
-    const batches = await db('explanation_batches')
-      .join('puzzles', 'explanation_batches.puzzle_id', 'puzzles.id')
-      .select(
-        'explanation_batches.*',
-        'puzzles.title as puzzle_title',
-        'puzzles.puzzle_number'
-      )
+    const batches = await db
+      .selectFrom('explanation_batches')
+      .innerJoin('puzzles', 'explanation_batches.puzzle_id', 'puzzles.id')
+      .selectAll('explanation_batches')
+      .select(['puzzles.title as puzzle_title', 'puzzles.puzzle_number'])
       .orderBy('explanation_batches.created_at', 'desc')
       .limit(50)
+      .execute()
 
     return c.json(batches)
   } catch (error) {
@@ -319,7 +338,6 @@ adminExplanations.get('/batches/history', async (c) => {
 
 // POST /api/admin/explanations/batches/create
 adminExplanations.post('/batches/create', async (c) => {
-  requireAdmin(c)
   const { puzzleId, force } = await c.req.json().catch(() => ({}))
 
   if (!puzzleId) {
@@ -327,79 +345,60 @@ adminExplanations.post('/batches/create', async (c) => {
   }
 
   try {
-    const puzzle = await db('puzzles').where('id', puzzleId).first()
+    const puzzle = await db
+      .selectFrom('puzzles')
+      .selectAll()
+      .where('id', '=', puzzleId)
+      .executeTakeFirst()
     if (!puzzle) {
       throw new HTTPException(404, { message: 'Puzzle not found' })
     }
 
     const clues = JSON.parse(puzzle.clues)
     const encrypted = JSON.parse(puzzle.answers_encrypted || '{}')
-    
-    const rot13 = (str: string): string => {
-      return str.replace(/[a-zA-Z]/g, (c) => {
-        const base = c <= 'Z' ? 65 : 97
-        return String.fromCharCode(base + ((c.charCodeAt(0) - base + 13) % 26))
-      })
-    }
 
     const decryptList = (list: any[]) => (list || []).map((a) => ({ ...a, answer: rot13(a.answer) }))
-    const answersAcross = decryptList(encrypted.across)
-    const answersDown = decryptList(encrypted.down)
+    const answersByDirection: Record<'across' | 'down', Map<number, string>> = {
+      across: new Map(decryptList(encrypted.across).map((a: any) => [a.number, a.answer])),
+      down: new Map(decryptList(encrypted.down).map((a: any) => [a.number, a.answer])),
+    }
+
+    const existingRows = await db
+      .selectFrom('clue_explanations')
+      .select(['clue_number', 'direction', 'explanation_json'])
+      .where('puzzle_id', '=', puzzle.id)
+      .execute()
+
+    const existingMap = new Map<string, any>()
+    for (const row of existingRows) {
+      existingMap.set(`${row.clue_number}:${row.direction}`, row)
+    }
 
     const requests = []
 
-    // Across clues
-    for (const clue of clues.across || []) {
-      const existing = await db('clue_explanations')
-        .where({ puzzle_id: puzzle.id, clue_number: clue.number, direction: 'across' })
-        .first()
+    for (const direction of ['across', 'down'] as const) {
+      for (const clue of clues[direction] || []) {
+        const existing = existingMap.get(`${clue.number}:${direction}`)
 
-      if (existing && !force) continue
-      if (existing && force) {
-        try {
-          const parsed = JSON.parse(existing.explanation_json)
-          const steps = parsed?.wordplay_steps ?? parsed?.explanation?.wordplay_steps
-          if (Array.isArray(steps?.[0]?.tokens)) continue
-        } catch {}
+        if (existing && !force) continue
+        if (existing && force) {
+          try {
+            const parsed = JSON.parse(existing.explanation_json)
+            const steps = parsed?.wordplay_steps ?? parsed?.explanation?.wordplay_steps
+            if (Array.isArray(steps?.[0]?.tokens)) continue
+          } catch {}
+        }
+
+        const answer = answersByDirection[direction].get(clue.number)
+        if (!answer) continue
+
+        requests.push({
+          custom_id: `p${puzzle.id}_c${clue.number}_${direction}`,
+          method: 'POST',
+          url: '/v1/responses',
+          body: buildExplanationRequestBody(clue.clue, answer),
+        })
       }
-
-      const answerObj = answersAcross.find((a) => a.number === clue.number)
-      if (!answerObj) continue
-
-      const { buildExplanationRequestBody } = await import('../utils/openai')
-      requests.push({
-        custom_id: `p${puzzle.id}_c${clue.number}_across`,
-        method: 'POST',
-        url: '/v1/responses',
-        body: buildExplanationRequestBody(clue.clue, answerObj.answer),
-      })
-    }
-
-    // Down clues
-    for (const clue of clues.down || []) {
-      const existing = await db('clue_explanations')
-        .where({ puzzle_id: puzzle.id, clue_number: clue.number, direction: 'down' })
-        .first()
-
-      if (existing && !force) continue
-      if (existing && force) {
-        try {
-          const parsed = JSON.parse(existing.explanation_json)
-          const steps = parsed?.wordplay_steps ?? parsed?.explanation?.wordplay_steps
-          if (Array.isArray(steps?.[0]?.tokens)) continue
-        } catch {}
-      }
-
-      const answerObj = answersDown.find((a) => a.number === clue.number)
-      if (!answerObj) continue
-
-      const { buildExplanationRequestBody } = await import('../utils/openai')
-      requests.push({
-        custom_id: `p${puzzle.id}_c${clue.number}_down`,
-        method: 'POST',
-        url: '/v1/responses',
-        body: buildExplanationRequestBody(clue.clue, answerObj.answer),
-      })
     }
 
     if (requests.length === 0) {
@@ -422,12 +421,15 @@ adminExplanations.post('/batches/create', async (c) => {
       completion_window: '24h',
     })
 
-    await db('explanation_batches').insert({
-      batch_id: batch.id,
-      puzzle_id: puzzle.id,
-      status: 'pending',
-      input_file_id: file.id,
-    })
+    await db
+      .insertInto('explanation_batches')
+      .values({
+        batch_id: batch.id,
+        puzzle_id: puzzle.id,
+        status: 'pending',
+        input_file_id: file.id,
+      })
+      .execute()
 
     return c.json({
       success: true,
@@ -436,6 +438,7 @@ adminExplanations.post('/batches/create', async (c) => {
       requestCount: requests.length,
     })
   } catch (error: any) {
+    if (error instanceof HTTPException) throw error
     console.error('Error creating batch job:', error)
     throw new HTTPException(500, { message: error.message || 'Failed to create batch job' })
   }
@@ -443,20 +446,21 @@ adminExplanations.post('/batches/create', async (c) => {
 
 // POST /api/admin/explanations/batches/status/:batchId
 adminExplanations.post('/batches/status/:batchId', async (c) => {
-  requireAdmin(c)
   const batchId = c.req.param('batchId')
 
   try {
     const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
     const batchStatus = await openai.batches.retrieve(batchId)
 
-    await db('explanation_batches')
-      .where('batch_id', batchId)
-      .update({
+    await db
+      .updateTable('explanation_batches')
+      .set({
         status: batchStatus.status,
         output_file_id: batchStatus.output_file_id || null,
-        updated_at: db.fn.now(),
+        updated_at: now(),
       })
+      .where('batch_id', '=', batchId)
+      .execute()
 
     return c.json({
       batch_id: batchId,
@@ -464,6 +468,7 @@ adminExplanations.post('/batches/status/:batchId', async (c) => {
       output_file_id: batchStatus.output_file_id || null,
     })
   } catch (error: any) {
+    if (error instanceof HTTPException) throw error
     console.error('Error checking batch status:', error)
     throw new HTTPException(500, { message: error.message || 'Failed to retrieve batch status' })
   }
@@ -471,11 +476,14 @@ adminExplanations.post('/batches/status/:batchId', async (c) => {
 
 // POST /api/admin/explanations/batches/apply/:batchId
 adminExplanations.post('/batches/apply/:batchId', async (c) => {
-  requireAdmin(c)
   const batchId = c.req.param('batchId')
 
   try {
-    const batchRecord = await db('explanation_batches').where('batch_id', batchId).first()
+    const batchRecord = await db
+      .selectFrom('explanation_batches')
+      .selectAll()
+      .where('batch_id', '=', batchId)
+      .executeTakeFirst()
     if (!batchRecord) {
       throw new HTTPException(404, { message: 'Batch not found in database' })
     }
@@ -513,15 +521,10 @@ adminExplanations.post('/batches/apply/:batchId', async (c) => {
       return value
     }
 
-    const rot13 = (str: string): string => {
-      return str.replace(/[a-zA-Z]/g, (c) => {
-        const base = c <= 'Z' ? 65 : 97
-        return String.fromCharCode(base + ((c.charCodeAt(0) - base + 13) % 26))
-      })
-    }
-
     const { ExplanationSchema } = await import('../utils/crypticSchema')
     const { ExplanationService } = await import('../services/explanationService')
+
+    const puzzleCache = new Map<number, { clues: any; encrypted: any } | null>()
 
     for (const result of results) {
       try {
@@ -577,12 +580,23 @@ adminExplanations.post('/batches/apply/:batchId', async (c) => {
           continue
         }
 
-        const puzzle = await db('puzzles').where('id', puzzleId).first()
-        if (!puzzle) continue
+        if (!puzzleCache.has(puzzleId)) {
+          const puzzle = await db
+            .selectFrom('puzzles')
+            .select(['clues', 'answers_encrypted'])
+            .where('id', '=', puzzleId)
+            .executeTakeFirst()
+          puzzleCache.set(
+            puzzleId,
+            puzzle
+              ? { clues: JSON.parse(puzzle.clues), encrypted: JSON.parse(puzzle.answers_encrypted || '{}') }
+              : null,
+          )
+        }
+        const cachedPuzzle = puzzleCache.get(puzzleId)
+        if (!cachedPuzzle) continue
 
-        const clues = JSON.parse(puzzle.clues)
-        const encrypted = JSON.parse(puzzle.answers_encrypted || '{}')
-
+        const { clues, encrypted } = cachedPuzzle
         const clueList = direction === 'across' ? clues.across : clues.down
         const answerList = direction === 'across' ? encrypted.across : encrypted.down
 
@@ -610,14 +624,16 @@ adminExplanations.post('/batches/apply/:batchId', async (c) => {
     }
 
     if (successCount > 0) {
-      await db('explanation_batches')
-        .where('batch_id', batchId)
-        .update({
+      await db
+        .updateTable('explanation_batches')
+        .set({
           status: batch.status,
           output_file_id: batch.output_file_id,
-          applied_at: db.fn.now(),
-          updated_at: db.fn.now(),
+          applied_at: now(),
+          updated_at: now(),
         })
+        .where('batch_id', '=', batchId)
+        .execute()
     }
 
     return c.json({
@@ -627,8 +643,39 @@ adminExplanations.post('/batches/apply/:batchId', async (c) => {
       validation_failed: validationFailCount,
     })
   } catch (error: any) {
+    if (error instanceof HTTPException) throw error
     console.error('Error applying batch results:', error)
     throw new HTTPException(500, { message: error.message || 'Failed to apply batch results' })
+  }
+})
+
+// GET /api/admin/explanations/:puzzleId (kept after static routes)
+adminExplanations.get('/:puzzleId', async (c) => {
+  const puzzleId = c.req.param('puzzleId')
+
+  try {
+    const explanations = await db
+      .selectFrom('clue_explanations')
+      .selectAll('clue_explanations')
+      .select((eb) =>
+        eb
+          .selectFrom('explanation_reports')
+          .select(eb.fn.countAll<number>().as('count'))
+          .whereRef('explanation_reports.puzzle_id', '=', 'clue_explanations.puzzle_id')
+          .whereRef('explanation_reports.clue_number', '=', 'clue_explanations.clue_number')
+          .whereRef('explanation_reports.direction', '=', 'clue_explanations.direction')
+          .where('explanation_reports.explanation_updated', '=', 0)
+          .as('pending_reports'),
+      )
+      .where('clue_explanations.puzzle_id', '=', Number(puzzleId))
+      .orderBy('clue_explanations.clue_number')
+      .orderBy('clue_explanations.direction')
+      .execute()
+
+    return c.json(explanations)
+  } catch (error) {
+    console.error('Error fetching explanations:', error)
+    throw new HTTPException(500, { message: 'Failed to fetch explanations' })
   }
 })
 

@@ -7,8 +7,8 @@ This document contains guidelines for agentic coding agents working on the Crypt
 This is a full-stack crossword puzzle application with:
 
 - **Frontend**: React + TypeScript + Vite + Tailwind CSS
-- **Backend**: Bun.serve (native) + TypeScript + SQLite/Knex
-- **Database**: SQLite with Knex migrations
+- **Backend**: Bun.serve (native) + TypeScript + SQLite
+- **Database**: SQLite. The server queries it through Kysely (`kysely/db.ts`, using the `kysely-bun-dialects` package); Knex is used only for migrations, command-line scripts, and test fixtures
 - **Authentication**: Unified JWT-based authentication with admin role flag
 
 Use Bun instead of node/npm for all commands, including running scripts and managing dependencies. (Use `bun add` instead of `npm install`)
@@ -207,10 +207,11 @@ function handleOptional(ctx: Context) {
 
 ### Database Patterns
 
-- Use **Knex migrations** for schema changes
-- Store JSON data as **stringified JSON** in SQLite
-- Use **parameterized queries** (Knex handles this)
-- Tests use `beforeEach`/`afterEach` with migrations for isolation
+- Server code (routes, services, middleware) queries through **Kysely**: `import { db } from '../kysely/db'`. Do not import `db-knex` from server code.
+- Use **Knex migrations** for schema changes. After a migration, update the matching interface in `kysely/db.d.ts` (`kysely-codegen` currently fails to run in this setup).
+- Store JSON data as **stringified JSON** in SQLite; booleans as `0`/`1`
+- Use **parameterized queries** (Kysely and Knex both handle this)
+- Tests use `beforeEach`/`afterEach` with migrations for isolation. Knex (migrations, fixtures) and Kysely (server code) share one temporary database file per test run, set up in `tests/setup.ts`.
 - Database schema DDL files are exported to `crossword-backend/tables/` for reference.
 
 ### Generating DDL Files
@@ -271,7 +272,7 @@ crossword-backend/
 - **Never commit** secrets.js or .env files
 - Use **admin authentication** for protected routes
 - Validate **all input data** on the backend
-- Use **parameterized queries** (Knex prevents SQL injection)
+- Use **parameterized queries** (Kysely and Knex prevent SQL injection)
 
 ## Environment Setup
 

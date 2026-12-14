@@ -264,7 +264,7 @@ export function verifyExplanation(
     }
 
     // Cast and filter placeholder steps
-    let steps: WordplayStep[] = rawSteps as WordplayStep[]
+    let steps: WordplayStep[] = rawSteps as unknown as WordplayStep[]
     steps = steps.filter((s) => !isPlaceholderStep(s))
 
     if (steps.length === 0) {

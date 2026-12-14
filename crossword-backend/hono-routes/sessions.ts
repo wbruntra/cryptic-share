@@ -7,12 +7,15 @@ import { SessionService } from '../services/sessionService'
 import { SSEService } from '../services/sseService'
 import { Broadcaster } from '../services/broadcaster'
 import { PushService } from '../services/pushService'
-import db from '../db-knex'
+import { db } from '../kysely/db'
 import type { ClueLookup, ReferencedClue } from '../utils/openrouter'
 
 type Variables = { user: AuthUser | null }
 
 const sessions = new Hono<{ Variables: Variables }>()
+
+// Deduplicate concurrent explanation generations for the same clue
+const inFlightExplanations = new Map<string, Promise<any>>()
 
 // GET /api/sessions - Get all sessions for authenticated user
 sessions.get('/', async (c) => {
@@ -171,6 +174,7 @@ sessions.post('/:sessionId/check', async (c) => {
 
     return c.json({ success: true, incorrectCount: incorrect.length, errorCells })
   } catch (error) {
+    if (error instanceof HTTPException) throw error
     console.error('Error checking session:', error)
     throw new HTTPException(500, { message: 'Failed to check session' })
   }
@@ -302,53 +306,69 @@ sessions.post('/:sessionId/explain', async (c) => {
     }
 
     // Return 202 immediately and process in background
+    const inFlightKey = `${session.id}:${clueNumber}:${direction}`
     setImmediate(async () => {
       try {
-        const { getCorrectAnswersStructure, rot13 } = await import('../utils/answerChecker')
-        const { puzzleAnswers } = await getCorrectAnswersStructure(session.id)
+        let pending = inFlightExplanations.get(inFlightKey)
+        if (!pending) {
+          pending = (async () => {
+            const { getCorrectAnswersStructure, rot13 } = await import('../utils/answerChecker')
+            const { puzzleAnswers } = await getCorrectAnswersStructure(session.id)
 
-        if (!puzzleAnswers) {
-          return
+            if (!puzzleAnswers) {
+              throw new Error('No answers available for this puzzle')
+            }
+
+            const clueList = direction === 'across' ? session.clues.across : session.clues.down
+            const clueEntry = clueList?.find((c: any) => c.number === clueNumber)
+            if (!clueEntry) {
+              throw new Error('Clue not found')
+            }
+
+            const answerList = puzzleAnswers[direction]
+            const answerEntry = answerList?.find((a: any) => a.number === clueNumber)
+            if (!answerEntry) {
+              throw new Error('Answer not found for clue')
+            }
+
+            const decryptedAnswer = rot13(answerEntry.answer)
+              .toUpperCase()
+              .replace(/[^A-Z]/g, '')
+
+            const lookupClue: ClueLookup = async (number, dir) => {
+              const found: ReferencedClue[] = []
+              for (const d of ['across', 'down'] as const) {
+                if (dir && dir !== d) continue
+                const clue = session.clues[d]?.find((c: any) => c.number === number)
+                const answer = puzzleAnswers[d]?.find((a: any) => a.number === number)
+                if (!clue || !answer) continue
+                found.push({
+                  number,
+                  direction: d,
+                  clue: clue.clue,
+                  answer: rot13(answer.answer).toUpperCase().replace(/[^A-Z]/g, ''),
+                })
+              }
+              return found
+            }
+
+            const { ExplanationService: ES } = await import('../services/explanationService')
+            const { explanation } = await ES.getOrCreateExplanation(
+              session.id,
+              clueNumber,
+              direction,
+              clueEntry.clue,
+              decryptedAnswer,
+              lookupClue,
+            )
+            return explanation
+          })().finally(() => {
+            inFlightExplanations.delete(inFlightKey)
+          })
+          inFlightExplanations.set(inFlightKey, pending)
         }
 
-        const clueList = direction === 'across' ? session.clues.across : session.clues.down
-        const clueEntry = clueList?.find((c: any) => c.number === clueNumber)
-        if (!clueEntry) return
-
-        const answerList = puzzleAnswers[direction]
-        const answerEntry = answerList?.find((a: any) => a.number === clueNumber)
-        if (!answerEntry) return
-
-        const decryptedAnswer = rot13(answerEntry.answer)
-          .toUpperCase()
-          .replace(/[^A-Z]/g, '')
-
-        const lookupClue: ClueLookup = async (number, dir) => {
-          const found: ReferencedClue[] = []
-          for (const d of ['across', 'down'] as const) {
-            if (dir && dir !== d) continue
-            const clue = session.clues[d]?.find((c: any) => c.number === number)
-            const answer = puzzleAnswers[d]?.find((a: any) => a.number === number)
-            if (!clue || !answer) continue
-            found.push({
-              number,
-              direction: d,
-              clue: clue.clue,
-              answer: rot13(answer.answer).toUpperCase().replace(/[^A-Z]/g, ''),
-            })
-          }
-          return found
-        }
-
-        const { ExplanationService: ES } = await import('../services/explanationService')
-        const { explanation } = await ES.getOrCreateExplanation(
-          session.id,
-          clueNumber,
-          direction,
-          clueEntry.clue,
-          decryptedAnswer,
-          lookupClue,
-        )
+        const explanation = await pending
 
         await Broadcaster.broadcast(sessionId, 'explanation_ready', {
           requestId,
@@ -409,15 +429,17 @@ sessions.post('/:sessionId/report-explanation', async (c) => {
     const userId = (user?.id as number) || null
     const anonymousId = session.anonymous_id || null
 
-    const db = (await import('../db-knex')).default
-    await db('explanation_reports').insert({
-      puzzle_id: session.id,
-      clue_number: clueNumber,
-      direction,
-      user_id: userId,
-      anonymous_id: anonymousId,
-      feedback: feedback || null,
-    })
+    await db
+      .insertInto('explanation_reports')
+      .values({
+        puzzle_id: session.id,
+        clue_number: clueNumber,
+        direction,
+        user_id: userId,
+        anonymous_id: anonymousId,
+        feedback: feedback || null,
+      })
+      .execute()
 
     return c.json({ success: true, message: 'Report submitted successfully' })
   } catch (error: any) {
@@ -430,19 +452,28 @@ sessions.post('/:sessionId/report-explanation', async (c) => {
 // POST /api/sessions/:sessionId/claim - Claim a word
 sessions.post('/:sessionId/claim', async (c) => {
   const sessionId = c.req.param('sessionId')
+  const authUser = c.get('user')
   const body = await c.req.json().catch(() => ({}))
-  const { clueKey, userId, username } = body
+  const { clueKey, username: bodyUsername } = body
 
-  if (!sessionId || !clueKey || !username) {
-    throw new HTTPException(400, { message: 'Missing sessionId, clueKey, or username' })
+  // Derive identity from JWT when authenticated; never trust client-supplied userId
+  const resolvedUserId = authUser ? Number(authUser.id) : null
+  const resolvedUsername = authUser
+    ? authUser.username
+    : typeof bodyUsername === 'string'
+      ? bodyUsername.trim()
+      : ''
+
+  if (!sessionId || !clueKey || !resolvedUsername || resolvedUsername.length > 64) {
+    throw new HTTPException(400, { message: 'Missing sessionId, clueKey, or valid username' })
   }
 
   try {
     const claimed = await SessionService.recordWordAttribution(
       sessionId,
       clueKey,
-      userId || null,
-      username,
+      resolvedUserId,
+      resolvedUsername,
     )
 
     if (claimed) {
@@ -450,22 +481,29 @@ sessions.post('/:sessionId/claim', async (c) => {
 
       await Broadcaster.broadcast(sessionId, 'word_claimed', {
         clueKey,
-        userId: userId || null,
-        username,
+        userId: resolvedUserId,
+        username: resolvedUsername,
         timestamp,
       })
 
       // Trigger push notifications for other subscribers
       try {
         // Get puzzle title for the notification
-        const session = await db('puzzle_sessions')
-          .join('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
-          .where('puzzle_sessions.session_id', sessionId)
+        const session = await db
+          .selectFrom('puzzle_sessions')
+          .innerJoin('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
+          .where('puzzle_sessions.session_id', '=', sessionId)
           .select('puzzles.title')
-          .first()
+          .executeTakeFirst()
 
         if (session) {
-          void PushService.notifyOnWordClaim(sessionId, session.title, userId || null, username, clueKey)
+          void PushService.notifyOnWordClaim(
+            sessionId,
+            session.title,
+            resolvedUserId,
+            resolvedUsername,
+            clueKey,
+          )
         }
       } catch (notifyError) {
         // Don't fail the claim if notifications fail
@@ -487,11 +525,25 @@ sessions.get('/:sessionId/events', async (c) => {
 
   return streamSSE(c, async (stream) => {
     let clientId: string | null = null
+    let closed = false
+
+    const abortPromise = new Promise<void>((resolve) => {
+      stream.onAbort(() => {
+        closed = true
+        if (clientId) {
+          SSEService.removeClient(clientId)
+        }
+        resolve()
+      })
+    })
 
     // Create writer interface for SSEService
     const writer = {
       write(data: string) {
-        stream.write(data)
+        if (closed || stream.closed || stream.aborted) {
+          throw new Error('SSE stream closed')
+        }
+        void stream.write(data)
       },
     } as any
 
@@ -517,17 +569,8 @@ sessions.get('/:sessionId/events', async (c) => {
       console.error('Error sending session snapshot on SSE connect:', error)
     }
 
-    // Keep connection alive until client disconnects
-    stream.onAbort(() => {
-      if (clientId) {
-        SSEService.removeClient(clientId)
-      }
-    })
-
-    // Keep the connection open
-    while (true) {
-      await stream.sleep(30000) // Sleep for 30 seconds
-    }
+    // Keep connection open until client disconnects (exits cleanly on abort)
+    await abortPromise
   })
 })
 
@@ -537,8 +580,15 @@ sessions.post('/:sessionId/cell', async (c) => {
   const body = await c.req.json().catch(() => ({}))
   const { r, c: col, value } = body
 
-  if (r === undefined || col === undefined || value === undefined) {
-    throw new HTTPException(400, { message: 'Missing r, c, or value' })
+  if (
+    !Number.isInteger(r) ||
+    r < 0 ||
+    !Number.isInteger(col) ||
+    col < 0 ||
+    typeof value !== 'string' ||
+    value.length > 1
+  ) {
+    throw new HTTPException(400, { message: 'Invalid r, c, or value' })
   }
 
   try {
@@ -560,13 +610,21 @@ sessions.post('/:sessionId/cells', async (c) => {
   const body = await c.req.json().catch(() => ({}))
   const { updates } = body
 
-  if (!Array.isArray(updates)) {
+  if (!Array.isArray(updates) || updates.length > 500) {
     throw new HTTPException(400, { message: 'Missing or invalid updates array' })
   }
 
   for (const update of updates) {
-    if (update.r === undefined || update.c === undefined || update.value === undefined) {
-      throw new HTTPException(400, { message: 'Missing r, c, or value in update item' })
+    if (
+      !update ||
+      !Number.isInteger(update.r) ||
+      update.r < 0 ||
+      !Number.isInteger(update.c) ||
+      update.c < 0 ||
+      typeof update.value !== 'string' ||
+      update.value.length > 1
+    ) {
+      throw new HTTPException(400, { message: 'Invalid r, c, or value in update item' })
     }
   }
 

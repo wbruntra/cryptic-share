@@ -1,16 +1,21 @@
-import db from '../db-knex'
+import { sql, type Updateable } from 'kysely'
+import { db } from '../kysely/db'
+import type { Puzzles } from '../kysely/db.d'
 import { calculateLetterCount } from '../utils/stateHelpers'
 
 export class PuzzleService {
   static async getAllPuzzles(includeUnpublished = false) {
-    const query = db('puzzles')
-      .select('id', 'title', 'book', 'puzzle_number')
+    let query = db
+      .selectFrom('puzzles')
+      .select(['id', 'title', 'book', 'puzzle_number'])
       // Numeric-cast so book "10" sorts after "9", not before "2"
-      .orderByRaw('CAST(book as INTEGER), puzzle_number, title')
+      .orderBy(sql`CAST(book as INTEGER)`)
+      .orderBy('puzzle_number')
+      .orderBy('title')
     if (!includeUnpublished) {
-      query.where((b) => b.where('is_published', true).orWhere('is_published', 1))
+      query = query.where('is_published', '=', 1)
     }
-    return await query
+    return await query.execute()
   }
 
   static isPlaceholder(value: string) {
@@ -38,7 +43,10 @@ export class PuzzleService {
   }
 
   static async getPuzzlesMissingClues() {
-    const puzzles: any[] = await db('puzzles').select('id', 'title', 'grid', 'clues', 'book', 'puzzle_number')
+    const puzzles = await db
+      .selectFrom('puzzles')
+      .select(['id', 'title', 'grid', 'clues', 'book', 'puzzle_number'])
+      .execute()
 
     return puzzles
       .filter((p) => typeof p.grid === 'string' && p.grid.trim().length > 0)
@@ -52,7 +60,7 @@ export class PuzzleService {
   }
 
   static async getPuzzleById(id: number) {
-    const puzzle: any = await db('puzzles').where({ id }).first()
+    const puzzle: any = await db.selectFrom('puzzles').selectAll().where('id', '=', id).executeTakeFirst()
 
     if (!puzzle) {
       return null
@@ -67,38 +75,47 @@ export class PuzzleService {
     return puzzle
   }
 
-  static async createPuzzle(title: string, grid: string, clues: any) {
+  static async createPuzzle(
+    title: string,
+    grid: string,
+    clues: any,
+    options?: { book?: string; puzzleNumber?: string },
+  ) {
     // Normalize the grid so trailing/leading whitespace doesn't create phantom
     // cells that mismatch letter_count later.
     const normalizedGrid = grid.trim()
     const letterCount = calculateLetterCount(normalizedGrid)
     const isPublished = !PuzzleService.hasMissingClues(clues)
 
-    const [id] = await db('puzzles').insert({
-      title,
-      grid: normalizedGrid,
-      clues: JSON.stringify(clues),
-      letter_count: letterCount,
-      answers_encrypted: clues.answers_encrypted
-        ? JSON.stringify(clues.answers_encrypted)
-        : undefined,
-      // Hack: populating puzzle_number with title and hardcoding book to 3
-      puzzle_number: title as any,
-      book: '3',
-      is_published: isPublished,
-    })
+    const inserted = await db
+      .insertInto('puzzles')
+      .values({
+        title,
+        grid: normalizedGrid,
+        clues: JSON.stringify(clues),
+        letter_count: letterCount,
+        answers_encrypted: clues.answers_encrypted
+          ? JSON.stringify(clues.answers_encrypted)
+          : undefined,
+        // Stored as text when it comes from a title; the column type is loose in SQLite
+        puzzle_number: (options?.puzzleNumber ?? title) as any,
+        book: options?.book ?? '3',
+        is_published: isPublished ? 1 : 0,
+      })
+      .executeTakeFirst()
+    const id = Number(inserted.insertId)
 
     return { id, title, grid: normalizedGrid, clues, letter_count: letterCount, answers: clues.answers_encrypted, is_published: isPublished }
   }
 
   static async updatePuzzle(id: number, updates: { grid?: string; clues?: any; title?: string; is_published?: boolean }) {
-    const exists = await db('puzzles').where({ id }).first()
+    const exists = await db.selectFrom('puzzles').select('id').where('id', '=', id).executeTakeFirst()
 
     if (!exists) {
       return null
     }
 
-    const dbUpdates: any = {}
+    const dbUpdates: Updateable<Puzzles> = {}
     if (updates.grid !== undefined) {
       // Normalize the grid so trailing/leading whitespace doesn't create phantom
       // cells that mismatch letter_count later.
@@ -111,11 +128,11 @@ export class PuzzleService {
       dbUpdates.clues = JSON.stringify(updates.clues)
       // Auto-publish if they fix the clues
       if (!PuzzleService.hasMissingClues(updates.clues)) {
-        dbUpdates.is_published = true
+        dbUpdates.is_published = 1
       }
     }
     if (updates.title !== undefined) dbUpdates.title = updates.title
-    if (updates.is_published !== undefined) dbUpdates.is_published = updates.is_published
+    if (updates.is_published !== undefined) dbUpdates.is_published = updates.is_published ? 1 : 0
     // Handle answers separately if passed in updates (e.g. from frontend as 'answers')
     if ((updates as any).answers !== undefined) {
       dbUpdates.answers_encrypted = JSON.stringify((updates as any).answers)
@@ -125,12 +142,34 @@ export class PuzzleService {
       return { updated: false, message: 'No fields to update' }
     }
 
-    await db('puzzles').where({ id }).update(dbUpdates)
+    await db.updateTable('puzzles').set(dbUpdates).where('id', '=', id).execute()
     return { updated: true, id }
   }
 
+  /**
+   * Delete a puzzle and everything that references it. Foreign keys are
+   * enforced at runtime, so dependent rows must go first or the delete fails.
+   */
   static async deletePuzzle(id: number): Promise<boolean> {
-    const deleted = await db('puzzles').where({ id }).del()
-    return deleted > 0
+    return db.transaction().execute(async (trx) => {
+      await trx
+        .deleteFrom('session_push_subscriptions')
+        .where('session_id', 'in', (eb) =>
+          eb.selectFrom('puzzle_sessions').select('session_id').where('puzzle_id', '=', id),
+        )
+        .execute()
+      for (const table of [
+        'puzzle_sessions',
+        'explanation_reports',
+        'clue_explanations',
+        'explanation_batches',
+        'parsewords_puzzles',
+      ] as const) {
+        await trx.deleteFrom(table).where('puzzle_id', '=', id).execute()
+      }
+
+      const deleted = await trx.deleteFrom('puzzles').where('id', '=', id).executeTakeFirst()
+      return Number(deleted.numDeletedRows) > 0
+    })
   }
 }

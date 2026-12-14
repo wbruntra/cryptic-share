@@ -284,7 +284,7 @@ export function ExplanationReviewPage() {
 
     setIsReporting(true)
     try {
-      await axios.post('/api/admin/reports', {
+      await axios.post('/api/admin/explanations/reports', {
         puzzleId: reportingClue.puzzle_id,
         clueNumber: reportingClue.clue_number,
         direction: reportingClue.direction,

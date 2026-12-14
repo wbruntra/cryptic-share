@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { requireAdmin, type AuthUser } from '../hono-middleware/auth'
-import db from '../db-knex'
+import { db } from '../kysely/db'
 import { generateParsewordsPuzzle, models as OPENROUTER_MODELS } from '../utils/parsewordsGenerator'
 
 type Variables = { user: AuthUser | null }
@@ -37,8 +37,15 @@ function shufflePuzzleTriggers(puzzle: Record<string, unknown>): Record<string, 
 // GET /api/parsewords
 // Returns all saved parsewords puzzles (public — used by the game)
 parsewords.get('/', async (c) => {
-  const rows = await db('parsewords_puzzles')
-    .select(
+  const rows = await db
+    .selectFrom('parsewords_puzzles')
+    .leftJoin('clue_explanations', (join) =>
+      join
+        .onRef('clue_explanations.puzzle_id', '=', 'parsewords_puzzles.puzzle_id')
+        .onRef('clue_explanations.clue_number', '=', 'parsewords_puzzles.clue_number')
+        .onRef('clue_explanations.direction', '=', 'parsewords_puzzles.direction'),
+    )
+    .select([
       'parsewords_puzzles.id',
       'parsewords_puzzles.puzzle_id',
       'parsewords_puzzles.clue_number',
@@ -47,24 +54,28 @@ parsewords.get('/', async (c) => {
       'parsewords_puzzles.updated_at',
       'clue_explanations.clue_text',
       'clue_explanations.answer',
-    )
-    .leftJoin('clue_explanations', function () {
-      this.on('clue_explanations.puzzle_id', 'parsewords_puzzles.puzzle_id')
-        .andOn('clue_explanations.clue_number', 'parsewords_puzzles.clue_number')
-        .andOn('clue_explanations.direction', 'parsewords_puzzles.direction')
-    })
-    .orderBy(['parsewords_puzzles.puzzle_id', 'parsewords_puzzles.clue_number'])
+    ])
+    .orderBy('parsewords_puzzles.puzzle_id')
+    .orderBy('parsewords_puzzles.clue_number')
+    .execute()
 
-  return c.json(rows.map((row) => ({
-    id: row.id,
-    puzzleId: row.puzzle_id,
-    clueNumber: row.clue_number,
-    direction: row.direction,
-    clueText: row.clue_text,
-    answer: row.answer,
-    updatedAt: row.updated_at,
-    puzzle: shufflePuzzleTriggers(JSON.parse(row.puzzle_json)),
-  })))
+  return c.json(rows.flatMap((row) => {
+    try {
+      return [{
+        id: row.id,
+        puzzleId: row.puzzle_id,
+        clueNumber: row.clue_number,
+        direction: row.direction,
+        clueText: row.clue_text,
+        answer: row.answer,
+        updatedAt: row.updated_at,
+        puzzle: shufflePuzzleTriggers(JSON.parse(row.puzzle_json)),
+      }]
+    } catch (e) {
+      console.error(`Invalid parsewords puzzle_json for id=${row.id}:`, e)
+      return []
+    }
+  }))
 })
 
 // GET /api/parsewords/puzzle/:puzzleId
@@ -72,9 +83,16 @@ parsewords.get('/', async (c) => {
 parsewords.get('/puzzle/:puzzleId', async (c) => {
   const puzzleId = c.req.param('puzzleId')
 
-  const rows = await db('parsewords_puzzles')
-    .where('parsewords_puzzles.puzzle_id', puzzleId)
-    .select(
+  const rows = await db
+    .selectFrom('parsewords_puzzles')
+    .leftJoin('clue_explanations', (join) =>
+      join
+        .onRef('clue_explanations.puzzle_id', '=', 'parsewords_puzzles.puzzle_id')
+        .onRef('clue_explanations.clue_number', '=', 'parsewords_puzzles.clue_number')
+        .onRef('clue_explanations.direction', '=', 'parsewords_puzzles.direction'),
+    )
+    .where('parsewords_puzzles.puzzle_id', '=', Number(puzzleId))
+    .select([
       'parsewords_puzzles.id',
       'parsewords_puzzles.clue_number',
       'parsewords_puzzles.direction',
@@ -82,23 +100,27 @@ parsewords.get('/puzzle/:puzzleId', async (c) => {
       'parsewords_puzzles.updated_at',
       'clue_explanations.clue_text',
       'clue_explanations.answer',
-    )
-    .leftJoin('clue_explanations', function () {
-      this.on('clue_explanations.puzzle_id', 'parsewords_puzzles.puzzle_id')
-        .andOn('clue_explanations.clue_number', 'parsewords_puzzles.clue_number')
-        .andOn('clue_explanations.direction', 'parsewords_puzzles.direction')
-    })
-    .orderBy(['parsewords_puzzles.clue_number', 'parsewords_puzzles.direction'])
+    ])
+    .orderBy('parsewords_puzzles.clue_number')
+    .orderBy('parsewords_puzzles.direction')
+    .execute()
 
-  return c.json(rows.map((row) => ({
-    id: row.id,
-    clueNumber: row.clue_number,
-    direction: row.direction,
-    clueText: row.clue_text,
-    answer: row.answer,
-    updatedAt: row.updated_at,
-    puzzle: shufflePuzzleTriggers(JSON.parse(row.puzzle_json)),
-  })))
+  return c.json(rows.flatMap((row) => {
+    try {
+      return [{
+        id: row.id,
+        clueNumber: row.clue_number,
+        direction: row.direction,
+        clueText: row.clue_text,
+        answer: row.answer,
+        updatedAt: row.updated_at,
+        puzzle: shufflePuzzleTriggers(JSON.parse(row.puzzle_json)),
+      }]
+    } catch (e) {
+      console.error(`Invalid parsewords puzzle_json for id=${row.id}:`, e)
+      return []
+    }
+  }))
 })
 
 // GET /api/parsewords/admin/clues/:puzzleId
@@ -107,9 +129,16 @@ parsewords.get('/admin/clues/:puzzleId', async (c) => {
   requireAdmin(c)
   const puzzleId = c.req.param('puzzleId')
 
-  const rows = await db('clue_explanations')
-    .where('clue_explanations.puzzle_id', puzzleId)
-    .select(
+  const rows = await db
+    .selectFrom('clue_explanations')
+    .leftJoin('parsewords_puzzles', (join) =>
+      join
+        .onRef('parsewords_puzzles.puzzle_id', '=', 'clue_explanations.puzzle_id')
+        .onRef('parsewords_puzzles.clue_number', '=', 'clue_explanations.clue_number')
+        .onRef('parsewords_puzzles.direction', '=', 'clue_explanations.direction'),
+    )
+    .where('clue_explanations.puzzle_id', '=', Number(puzzleId))
+    .select([
       'clue_explanations.id as explanation_id',
       'clue_explanations.clue_number',
       'clue_explanations.direction',
@@ -119,13 +148,10 @@ parsewords.get('/admin/clues/:puzzleId', async (c) => {
       'parsewords_puzzles.id as parsewords_id',
       'parsewords_puzzles.puzzle_json',
       'parsewords_puzzles.updated_at as parsewords_updated_at',
-    )
-    .leftJoin('parsewords_puzzles', function () {
-      this.on('parsewords_puzzles.puzzle_id', 'clue_explanations.puzzle_id')
-        .andOn('parsewords_puzzles.clue_number', 'clue_explanations.clue_number')
-        .andOn('parsewords_puzzles.direction', 'clue_explanations.direction')
-    })
-    .orderBy(['clue_explanations.clue_number', 'clue_explanations.direction'])
+    ])
+    .orderBy('clue_explanations.clue_number')
+    .orderBy('clue_explanations.direction')
+    .execute()
 
   return c.json(rows.map((row) => ({
     explanationId: row.explanation_id,
@@ -171,9 +197,13 @@ parsewords.post('/admin/generate', async (c) => {
     throw new HTTPException(400, { message: 'Missing puzzleId, clueNumber, or direction' })
   }
 
-  const row = await db('clue_explanations')
-    .where({ puzzle_id: puzzleId, clue_number: clueNumber, direction })
-    .first()
+  const row = await db
+    .selectFrom('clue_explanations')
+    .select(['clue_text', 'answer', 'explanation_json'])
+    .where('puzzle_id', '=', puzzleId)
+    .where('clue_number', '=', clueNumber)
+    .where('direction', '=', direction)
+    .executeTakeFirst()
 
   if (!row) {
     throw new HTTPException(404, { message: 'No explanation found for this clue' })
@@ -219,16 +249,22 @@ parsewords.post('/admin/save', async (c) => {
     throw new HTTPException(400, { message: 'Missing required fields' })
   }
 
-  await db('parsewords_puzzles')
-    .insert({
+  await db
+    .insertInto('parsewords_puzzles')
+    .values({
       puzzle_id: puzzleId,
       clue_number: clueNumber,
       direction,
       puzzle_json: JSON.stringify(puzzle),
-      updated_at: new Date(),
+      updated_at: new Date().toISOString(),
     })
-    .onConflict(['puzzle_id', 'clue_number', 'direction'])
-    .merge(['puzzle_json', 'updated_at'])
+    .onConflict((oc) =>
+      oc.columns(['puzzle_id', 'clue_number', 'direction']).doUpdateSet((eb) => ({
+        puzzle_json: eb.ref('excluded.puzzle_json'),
+        updated_at: eb.ref('excluded.updated_at'),
+      })),
+    )
+    .execute()
 
   return c.json({ ok: true })
 })

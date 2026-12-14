@@ -1,6 +1,6 @@
 import { test, expect, afterAll } from 'bun:test'
 import { Kysely, sql } from 'kysely'
-import { BunSqliteDialect } from '../kysely/bun-sqlite-dialect'
+import { BunSqliteDialect } from 'kysely-bun-dialects/sqlite'
 import { Database } from 'bun:sqlite'
 import type { DB } from '../kysely/db.d'
 

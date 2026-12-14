@@ -5,6 +5,7 @@
 | Date | Source | What Went Wrong | What To Do Instead |
 | ---- | ------ | --------------- | ------------------ |
 | 2026-06-17 | user + code review | HomePage showed 99% for a fully-filled session; play page showed complete. Two root causes: (1) `getUserAndFriendsSessions` read stale DB state while `getSessionWithPuzzle` returned newer in-memory cache state; (2) `countTotalCells` counted any non-'B' cell, so a trailing newline in `puzzles.grid` made the denominator one larger than `calculateLetterCount`/`letter_count`. Puzzle creation/update also did not trim grid strings, allowing trailing newlines to be persisted. | Use cached state (when present) in `getUserAndFriendsSessions`, derive completion from `puzzles.letter_count`, make `countTotalCells` count only 'W'/'N' cells to match `calculateLetterCount`, and trim `grid` in `PuzzleService.createPuzzle`/`updatePuzzle`. |
+| 2026-12-14 | self | Enabled `PRAGMA foreign_keys = ON` in `knexfile.ts` `test` config, which broke `db.migrate.rollback()` in tests (`DROP TABLE "puzzles" - FOREIGN KEY constraint failed` during Knex's SQLite table-rebuild `dropColumn`). Also bounded `c < state[r].length` in `SessionService`, which broke `sessionService.test.ts` tests that write to `c=2` on a 2-col test grid expecting `setCharAt` padding. | Enable `PRAGMA foreign_keys = ON` + `WAL` in `development`/`staging`/`production`, but keep `foreign_keys = OFF` in `test` so Knex rollbacks succeed; bound `r` to `[0, state.length)` and `c` to `[0, 100)` rather than `state[r].length`. |
 
 ## User Preferences
 

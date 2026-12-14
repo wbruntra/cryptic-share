@@ -1,6 +1,8 @@
 import { Hono } from 'hono'
+import { HTTPException } from 'hono/http-exception'
 import jwt from 'jsonwebtoken'
 import { JWT_SECRET } from './config'
+import { db } from './kysely/db'
 import type { AuthUser } from './hono-middleware/auth'
 
 // Import route modules
@@ -37,6 +39,15 @@ app.use('/api/*', async (c, next) => {
   if (token) {
     try {
       const decoded = jwt.verify(token, JWT_SECRET) as AuthUser
+      // Verify live admin status in DB so revoking admin takes effect immediately
+      if (decoded.isAdmin) {
+        const dbUser = await db
+          .selectFrom('users')
+          .select('is_admin')
+          .where('id', '=', Number(decoded.id))
+          .executeTakeFirst()
+        decoded.isAdmin = Boolean(dbUser?.is_admin)
+      }
       c.set('user', decoded)
     } catch {
       c.set('user', null)
@@ -46,6 +57,15 @@ app.use('/api/*', async (c, next) => {
   }
 
   await next()
+})
+
+// Consistent JSON error responses
+app.onError((err, c) => {
+  if (err instanceof HTTPException) {
+    return c.json({ error: err.message }, err.status)
+  }
+  console.error('Unhandled error:', err)
+  return c.json({ error: 'Internal server error' }, 500)
 })
 
 // Mount route modules

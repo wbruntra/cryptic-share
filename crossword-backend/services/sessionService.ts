@@ -1,4 +1,7 @@
-import db from '../db-knex'
+import crypto from 'crypto'
+import type { Updateable } from 'kysely'
+import { db } from '../kysely/db'
+import type { PuzzleSessions } from '../kysely/db.d'
 
 import {
   setCharAt,
@@ -14,27 +17,30 @@ import { getVerifiedCorrectState } from '../utils/answerChecker'
 export class SessionService {
   static generateSessionId(length = 12) {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+    const bytes = crypto.randomBytes(length)
     let result = ''
     for (let i = 0; i < length; i++) {
-      result += chars.charAt(Math.floor(Math.random() * chars.length))
+      result += chars[bytes[i]! % chars.length]
     }
     return result
   }
 
   static async getUserSessions(userId: number) {
-    const sessions = await db('puzzle_sessions')
-      .join('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
-      .where({ user_id: userId })
-      .select(
+    const sessions = await db
+      .selectFrom('puzzle_sessions')
+      .innerJoin('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
+      .where('puzzle_sessions.user_id', '=', userId)
+      .select([
         'puzzle_sessions.session_id',
         'puzzle_sessions.state',
         'puzzle_sessions.is_complete',
         'puzzles.title',
         'puzzles.id as puzzle_id',
-      )
+      ])
+      .execute()
 
     // Parse state for each session
-    return sessions.map((s: any) => ({
+    return sessions.map((s) => ({
       ...s,
       state: migrateLegacyState(JSON.parse(s.state)),
       is_complete: Boolean(s.is_complete),
@@ -71,16 +77,18 @@ export class SessionService {
     const friendIds = await FriendshipService.getFriendIds(userId)
     if (friendIds.length === 0) return null
 
-    const query = db('puzzle_sessions')
-      .where({ puzzle_id: puzzleId })
-      .whereIn('user_id', friendIds)
+    let query = db
+      .selectFrom('puzzle_sessions')
+      .selectAll()
+      .where('puzzle_id', '=', puzzleId)
+      .where('user_id', 'in', friendIds)
       .orderBy('created_at', 'asc')
 
     if (excludeSessionId) {
-      query.andWhereNot({ session_id: excludeSessionId })
+      query = query.where('session_id', '!=', excludeSessionId)
     }
 
-    return await query.first()
+    return await query.executeTakeFirst()
   }
 
   static async syncSessions(userId: number, sessionIds: string[]): Promise<number> {
@@ -89,9 +97,11 @@ export class SessionService {
 
     for (const anonymousSessionId of sessionIds) {
       // 1. Get the anonymous session
-      const anonymousSession = await db('puzzle_sessions')
-        .where({ session_id: anonymousSessionId })
-        .first()
+      const anonymousSession = await db
+        .selectFrom('puzzle_sessions')
+        .selectAll()
+        .where('session_id', '=', anonymousSessionId)
+        .executeTakeFirst()
 
       // If it doesn't exist or already belongs to a user (any user), skip
       if (!anonymousSession || anonymousSession.user_id) {
@@ -99,12 +109,12 @@ export class SessionService {
       }
 
       // 2. Check for an existing session for this user and puzzle
-      const userSession = await db('puzzle_sessions')
-        .where({
-          user_id: userId,
-          puzzle_id: anonymousSession.puzzle_id,
-        })
-        .first()
+      const userSession = await db
+        .selectFrom('puzzle_sessions')
+        .selectAll()
+        .where('user_id', '=', userId)
+        .where('puzzle_id', '=', anonymousSession.puzzle_id)
+        .executeTakeFirst()
 
       if (userSession) {
         // CONFLICT: Merge required
@@ -124,26 +134,29 @@ export class SessionService {
           const filledCount = countFilledLetters(mergedState)
 
           // Get puzzle's letter_count for completion check
-          const puzzle = await db('puzzles')
-            .where({ id: anonymousSession.puzzle_id })
+          const puzzle = await db
+            .selectFrom('puzzles')
             .select('letter_count')
-            .first()
+            .where('id', '=', anonymousSession.puzzle_id)
+            .executeTakeFirst()
 
           const isComplete = puzzle?.letter_count != null && filledCount >= puzzle.letter_count
 
-          await db('puzzle_sessions')
-            .where({ session_id: userSession.session_id })
-            .update({
+          await db
+            .updateTable('puzzle_sessions')
+            .set({
               state: JSON.stringify(mergedState),
               updated_at: now,
-              is_complete: isComplete
+              is_complete: isComplete ? 1 : 0,
             })
+            .where('session_id', '=', userSession.session_id)
+            .execute()
 
           // Invalidate cache for user session if it exists so next load gets merged state
-          this.cache.delete(userSession.session_id)
+          this.cache.delete(userSession.session_id!)
 
           // Delete anonymous session
-          await db('puzzle_sessions').where({ session_id: anonymousSessionId }).del()
+          await db.deleteFrom('puzzle_sessions').where('session_id', '=', anonymousSessionId).execute()
           this.cache.delete(anonymousSessionId)
 
           count++
@@ -175,23 +188,26 @@ export class SessionService {
               )
               const filledCount = countFilledLetters(mergedState)
 
-              const puzzle = await db('puzzles')
-                .where({ id: anonymousSession.puzzle_id })
+              const puzzle = await db
+                .selectFrom('puzzles')
                 .select('letter_count')
-                .first()
+                .where('id', '=', anonymousSession.puzzle_id)
+                .executeTakeFirst()
               const isComplete = puzzle?.letter_count != null && filledCount >= puzzle.letter_count
 
-              await db('puzzle_sessions')
-                .where({ session_id: friendSession.session_id })
-                .update({
+              await db
+                .updateTable('puzzle_sessions')
+                .set({
                   state: JSON.stringify(mergedState),
                   updated_at: now,
-                  is_complete: isComplete,
+                  is_complete: isComplete ? 1 : 0,
                 })
-              this.cache.delete(friendSession.session_id)
+                .where('session_id', '=', friendSession.session_id)
+                .execute()
+              this.cache.delete(friendSession.session_id!)
             }
 
-            await db('puzzle_sessions').where({ session_id: anonymousSessionId }).del()
+            await db.deleteFrom('puzzle_sessions').where('session_id', '=', anonymousSessionId).execute()
             this.cache.delete(anonymousSessionId)
             count++
           } catch (e) {
@@ -202,10 +218,11 @@ export class SessionService {
           }
         } else {
           // No conflict, no friend session either: just claim it
-          await db('puzzle_sessions').where({ session_id: anonymousSessionId }).update({
-            user_id: userId,
-            updated_at: now,
-          })
+          await db
+            .updateTable('puzzle_sessions')
+            .set({ user_id: userId, updated_at: now })
+            .where('session_id', '=', anonymousSessionId)
+            .execute()
           count++
         }
       }
@@ -224,53 +241,73 @@ export class SessionService {
 
     // If user is logged in, check for existing session
     if (userId) {
-      const existingSession = await db('puzzle_sessions')
-        .where({
-          user_id: userId,
-          puzzle_id: puzzleId,
-        })
-        .first()
+      const existingSession = await db
+        .selectFrom('puzzle_sessions')
+        .select('session_id')
+        .where('user_id', '=', userId)
+        .where('puzzle_id', '=', puzzleId)
+        .executeTakeFirst()
 
-      if (existingSession) {
+      if (existingSession?.session_id) {
+        // Cancel any pending debounced save and clear cache before resetting
+        const timer = this.saveTimers.get(existingSession.session_id)
+        if (timer) {
+          clearTimeout(timer)
+          this.saveTimers.delete(existingSession.session_id)
+        }
+        this.cache.delete(existingSession.session_id)
+
         // Reset the existing session
-        await db('puzzle_sessions').where({ session_id: existingSession.session_id }).update({
-          state: initialState,
-          updated_at: now,
-        })
+        await db
+          .updateTable('puzzle_sessions')
+          .set({ state: initialState, attributions: '{}', is_complete: 0, updated_at: now })
+          .where('session_id', '=', existingSession.session_id)
+          .execute()
         return existingSession.session_id
       }
     } else if (anonymousId) {
       // If user is anonymous, check for existing session with this anonymousId
       // IMPORTANT: Only check for sessions that are NOT already claimed by a user (user_id IS NULL).
-      const existingSession = await db('puzzle_sessions')
-        .where({
-          puzzle_id: puzzleId,
-          anonymous_id: anonymousId,
-        })
-        .whereNull('user_id')
-        .first()
+      const existingSession = await db
+        .selectFrom('puzzle_sessions')
+        .select('session_id')
+        .where('puzzle_id', '=', puzzleId)
+        .where('anonymous_id', '=', anonymousId)
+        .where('user_id', 'is', null)
+        .executeTakeFirst()
 
-      if (existingSession) {
+      if (existingSession?.session_id) {
+        const timer = this.saveTimers.get(existingSession.session_id)
+        if (timer) {
+          clearTimeout(timer)
+          this.saveTimers.delete(existingSession.session_id)
+        }
+        this.cache.delete(existingSession.session_id)
+
         // Reset the existing session
-        await db('puzzle_sessions').where({ session_id: existingSession.session_id }).update({
-          state: initialState,
-          updated_at: now,
-        })
+        await db
+          .updateTable('puzzle_sessions')
+          .set({ state: initialState, attributions: '{}', is_complete: 0, updated_at: now })
+          .where('session_id', '=', existingSession.session_id)
+          .execute()
         return existingSession.session_id
       }
     }
 
     // Create new session
     const sessionId = this.generateSessionId()
-    await db('puzzle_sessions').insert({
-      session_id: sessionId,
-      puzzle_id: puzzleId,
-      state: initialState,
-      user_id: userId,
-      anonymous_id: anonymousId || null,
-      created_at: now,
-      updated_at: now,
-    })
+    await db
+      .insertInto('puzzle_sessions')
+      .values({
+        session_id: sessionId,
+        puzzle_id: puzzleId,
+        state: initialState,
+        user_id: userId,
+        anonymous_id: anonymousId || null,
+        created_at: now,
+        updated_at: now,
+      })
+      .execute()
 
     return sessionId
   }
@@ -293,14 +330,14 @@ export class SessionService {
 
     // If user is logged in, check for existing session
     if (userId) {
-      const existingSession = await db('puzzle_sessions')
-        .where({
-          user_id: userId,
-          puzzle_id: puzzleId,
-        })
-        .first()
+      const existingSession = await db
+        .selectFrom('puzzle_sessions')
+        .select(['session_id', 'state', 'attributions'])
+        .where('user_id', '=', userId)
+        .where('puzzle_id', '=', puzzleId)
+        .executeTakeFirst()
 
-      if (existingSession) {
+      if (existingSession?.session_id) {
         // If this session is untouched, prefer joining a friend's session over
         // sitting on an orphan - this self-heals cases where an untouched session
         // got created for this user/puzzle before a friend's session was found
@@ -311,8 +348,11 @@ export class SessionService {
             puzzleId,
             existingSession.session_id,
           )
-          if (friendSession) {
-            await db('puzzle_sessions').where({ session_id: existingSession.session_id }).del()
+          if (friendSession?.session_id) {
+            await db
+              .deleteFrom('puzzle_sessions')
+              .where('session_id', '=', existingSession.session_id)
+              .execute()
             this.cache.delete(existingSession.session_id)
             return { sessionId: friendSession.session_id, isNew: false }
           }
@@ -323,53 +363,57 @@ export class SessionService {
 
       // Check if any friend has a session for this puzzle
       const friendSession = await this.findFriendSessionForPuzzle(userId, puzzleId)
-      if (friendSession) {
+      if (friendSession?.session_id) {
         // Join the friend's session by sharing the SAME session_id, rather than
         // creating a separate record for this user.
         return { sessionId: friendSession.session_id, isNew: false }
       }
     } else if (anonymousId) {
       // If user is anonymous, check for existing session with this anonymousId
-      const existingSession = await db('puzzle_sessions')
-        .where({
-          puzzle_id: puzzleId,
-          anonymous_id: anonymousId,
-        })
-        .whereNull('user_id')
-        .first()
+      const existingSession = await db
+        .selectFrom('puzzle_sessions')
+        .select('session_id')
+        .where('puzzle_id', '=', puzzleId)
+        .where('anonymous_id', '=', anonymousId)
+        .where('user_id', 'is', null)
+        .executeTakeFirst()
 
-      if (existingSession) {
+      if (existingSession?.session_id) {
         return { sessionId: existingSession.session_id, isNew: false }
       }
     }
 
     // Create new session
     const sessionId = this.generateSessionId()
-    await db('puzzle_sessions').insert({
-      session_id: sessionId,
-      puzzle_id: puzzleId,
-      state: initialState,
-      user_id: userId,
-      anonymous_id: anonymousId || null,
-      created_at: now,
-      updated_at: now,
-    })
+    await db
+      .insertInto('puzzle_sessions')
+      .values({
+        session_id: sessionId,
+        puzzle_id: puzzleId,
+        state: initialState,
+        user_id: userId,
+        anonymous_id: anonymousId || null,
+        created_at: now,
+        updated_at: now,
+      })
+      .execute()
 
     return { sessionId, isNew: true }
   }
 
   // In-memory cache for active sessions to reduce DB reads/writes
-  // Map<sessionId, { state: string[], lastAccess: number, dirty: boolean, letter_count?: number | null, is_complete?: boolean }>
   private static cache = new Map<string, {
     state: string[]
     lastAccess: number
     dirty: boolean
+    version: number
     letter_count?: number | null
     is_complete?: boolean
   }>()
   private static saveTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private static pendingLoads = new Map<string, Promise<string[] | null>>()
   private static pendingInits = new Map<string, Promise<string[]>>()
+  private static pendingAttributions = new Map<string, Promise<any>>()
 
   private static MAX_CACHE_SIZE = 1000
   private static CACHE_CLEANUP_THRESHOLD = 0.9
@@ -403,6 +447,7 @@ export class SessionService {
       state: string[]
       lastAccess: number
       dirty: boolean
+      version?: number
       letter_count?: number | null
       is_complete?: boolean
     }
@@ -410,7 +455,10 @@ export class SessionService {
     if (!this.cache.has(sessionId)) {
       this.evictCache()
     }
-    this.cache.set(sessionId, data)
+    this.cache.set(sessionId, {
+      ...data,
+      version: data.version ?? 0,
+    })
   }
 
   private static async getCachedOrLoad(sessionId: string): Promise<string[] | null> {
@@ -424,11 +472,12 @@ export class SessionService {
     if (!promise) {
       promise = (async () => {
         try {
-          const session = await db('puzzle_sessions')
-            .join('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
-            .where('puzzle_sessions.session_id', sessionId)
-            .select('puzzle_sessions.*', 'puzzles.letter_count')
-            .first()
+          const session = await db
+            .selectFrom('puzzle_sessions')
+            .innerJoin('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
+            .where('puzzle_sessions.session_id', '=', sessionId)
+            .select(['puzzle_sessions.state', 'puzzle_sessions.is_complete', 'puzzles.letter_count'])
+            .executeTakeFirst()
           if (!session) return null
 
           let state: string[] = []
@@ -461,114 +510,145 @@ export class SessionService {
     return await this.getCachedOrLoad(sessionId)
   }
 
+  private static async persistCachedSession(sessionId: string): Promise<void> {
+    const cached = this.cache.get(sessionId)
+    if (!cached || !cached.dirty) return
+
+    const saveVersion = cached.version
+    try {
+      const now = new Date().toISOString()
+      const filledCount = countFilledLetters(cached.state)
+
+      let letterCount = cached.letter_count
+      let currentIsComplete = cached.is_complete
+
+      // Lazy load if missing from cache
+      if (letterCount === undefined || currentIsComplete === undefined) {
+        const session = await db
+          .selectFrom('puzzle_sessions')
+          .innerJoin('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
+          .where('puzzle_sessions.session_id', '=', sessionId)
+          .select(['puzzles.letter_count', 'puzzle_sessions.is_complete'])
+          .executeTakeFirst()
+
+        if (session) {
+          letterCount = session.letter_count
+          currentIsComplete = Boolean(session.is_complete)
+          cached.letter_count = letterCount
+          cached.is_complete = currentIsComplete
+        }
+      }
+
+      const isComplete = letterCount != null && filledCount >= letterCount
+
+      const updateData: Updateable<PuzzleSessions> = {
+        state: JSON.stringify(cached.state),
+        updated_at: now,
+      }
+      if (isComplete !== currentIsComplete) {
+        updateData.is_complete = isComplete ? 1 : 0
+        cached.is_complete = isComplete
+      }
+
+      await db
+        .updateTable('puzzle_sessions')
+        .set(updateData)
+        .where('session_id', '=', sessionId)
+        .execute()
+
+      // Only clear dirty if no newer edits arrived while the DB update was in flight
+      if (cached.version === saveVersion) {
+        cached.dirty = false
+      }
+    } catch (e) {
+      console.error('Failed to save session state to DB', sessionId, e)
+    }
+  }
+
   private static scheduleSave(sessionId: string) {
     if (this.saveTimers.has(sessionId)) return
 
     const timer = setTimeout(async () => {
       this.saveTimers.delete(sessionId)
-      const cached = this.cache.get(sessionId)
-      if (cached && cached.dirty) {
-        try {
-          const now = new Date().toISOString()
-          // Check for completion
-          const filledCount = countFilledLetters(cached.state)
-
-          // Get puzzle's letter_count for comparison
-          let letterCount = cached.letter_count
-          let currentIsComplete = cached.is_complete
-
-          // Lazy load if missing from cache
-          if (letterCount === undefined || currentIsComplete === undefined) {
-            const session = await db('puzzle_sessions')
-              .join('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
-              .where('puzzle_sessions.session_id', sessionId)
-              .select('puzzles.letter_count', 'puzzle_sessions.is_complete')
-              .first()
-
-            if (session) {
-              letterCount = session.letter_count
-              currentIsComplete = Boolean(session.is_complete)
-              // Update cache
-              cached.letter_count = letterCount
-              cached.is_complete = currentIsComplete
-            }
-          }
-
-          const isComplete = letterCount != null && filledCount >= letterCount
-
-          // Only update is_complete if it changed
-          const updateData: any = {
-            state: JSON.stringify(cached.state),
-            updated_at: now,
-          }
-          if (isComplete !== currentIsComplete) {
-            updateData.is_complete = isComplete
-            // Update cache to reflect new status
-            cached.is_complete = isComplete
-          }
-
-          await db('puzzle_sessions').where({ session_id: sessionId }).update(updateData)
-          cached.dirty = false
-        } catch (e) {
-          console.error('Failed to save session state to DB', sessionId, e)
-        }
-      }
+      await this.persistCachedSession(sessionId)
     }, 1000) // 1 second debounce
 
     this.saveTimers.set(sessionId, timer)
   }
 
-  static async updateCell(sessionId: string, r: number, c: number, value: string): Promise<void> {
-    let state = await this.getCachedOrLoad(sessionId)
-    if (!state) return // Session not found
+  /**
+   * Flush all dirty cached sessions to the database (used during graceful shutdown).
+   */
+  static async flushAll(): Promise<void> {
+    for (const [sessionId, timer] of this.saveTimers) {
+      clearTimeout(timer)
+      this.saveTimers.delete(sessionId)
+    }
+    const dirtySessionIds = Array.from(this.cache.entries())
+      .filter(([_, val]) => val.dirty)
+      .map(([sessionId]) => sessionId)
+    await Promise.all(dirtySessionIds.map((id) => this.persistCachedSession(id)))
+  }
 
-    // Initialize state if empty (first edit)
-    if (!Array.isArray(state) || state.length === 0 || !state[r]) {
-      let initPromise = this.pendingInits.get(sessionId)
-      if (!initPromise) {
-        initPromise = (async () => {
-          const session = await db('puzzle_sessions')
-            .join('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
-            .where('puzzle_sessions.session_id', sessionId)
-            .select('puzzles.grid')
-            .first()
-
-          if (session && session.grid) {
-            const rows = session.grid.split('\n').map((row: string) => row.trim().split(' '))
-            const height = rows.length
-            const width = rows[0].length
-            const newState = createEmptyState(height, width)
-
-            const cached = this.cache.get(sessionId)
-            if (cached) cached.state = newState
-            return newState
-          } else {
-            throw new Error('Cannot initialize session')
-          }
-        })().finally(() => {
-          this.pendingInits.delete(sessionId)
-        })
-        this.pendingInits.set(sessionId, initPromise)
-      }
-
-      try {
-        state = await initPromise
-      } catch (err) {
-        return
-      }
+  private static async ensureStateInitialized(sessionId: string, state: string[]): Promise<string[] | null> {
+    if (Array.isArray(state) && state.length > 0) {
+      return state
     }
 
-    // Now state is string[]
-    if (state && state[r] !== undefined) {
-      // Use helper to set char
-      state[r] = setCharAt(state[r], c, value || ' ')
+    let initPromise = this.pendingInits.get(sessionId)
+    if (!initPromise) {
+      initPromise = (async () => {
+        const session = await db
+          .selectFrom('puzzle_sessions')
+          .innerJoin('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
+          .where('puzzle_sessions.session_id', '=', sessionId)
+          .select('puzzles.grid')
+          .executeTakeFirst()
 
-      // Mark dirty and schedule save
-      const cached = this.cache.get(sessionId)
-      if (cached) {
-        cached.dirty = true
-        this.scheduleSave(sessionId)
-      }
+        if (session && session.grid) {
+          const rows = session.grid.trim().split('\n').map((row: string) => row.trim().split(' '))
+          const height = rows.length
+          const width = rows[0]?.length ?? 0
+          const newState = createEmptyState(height, width)
+
+          const cached = this.cache.get(sessionId)
+          if (cached) cached.state = newState
+          return newState
+        } else {
+          throw new Error('Cannot initialize session')
+        }
+      })().finally(() => {
+        this.pendingInits.delete(sessionId)
+      })
+      this.pendingInits.set(sessionId, initPromise)
+    }
+
+    try {
+      return await initPromise
+    } catch {
+      return null
+    }
+  }
+
+  static async updateCell(sessionId: string, r: number, c: number, value: string): Promise<void> {
+    const loaded = await this.getCachedOrLoad(sessionId)
+    if (!loaded) return // Session not found
+
+    const state = await this.ensureStateInitialized(sessionId, loaded)
+    if (!state) return
+
+    // Bounds check: ignore out-of-bounds rows rather than corrupting or resetting state
+    if (r < 0 || r >= state.length || c < 0 || c >= 100) {
+      return
+    }
+
+    state[r] = setCharAt(state[r]!, c, value || ' ')
+
+    const cached = this.cache.get(sessionId)
+    if (cached) {
+      cached.dirty = true
+      cached.version++
+      this.scheduleSave(sessionId)
     }
   }
 
@@ -576,59 +656,16 @@ export class SessionService {
     sessionId: string,
     updates: Array<{ r: number; c: number; value: string }>
   ): Promise<void> {
-    let state = await this.getCachedOrLoad(sessionId)
-    if (!state) return // Session not found
+    const loaded = await this.getCachedOrLoad(sessionId)
+    if (!loaded) return // Session not found
 
-    // Initialize state if empty (first edit)
-    let needsInit = !Array.isArray(state) || state.length === 0
-    if (!needsInit) {
-      for (const update of updates) {
-        if (!state[update.r]) {
-          needsInit = true
-          break
-        }
-      }
-    }
-
-    if (needsInit) {
-      let initPromise = this.pendingInits.get(sessionId)
-      if (!initPromise) {
-        initPromise = (async () => {
-          const session = await db('puzzle_sessions')
-            .join('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
-            .where('puzzle_sessions.session_id', sessionId)
-            .select('puzzles.grid')
-            .first()
-
-          if (session && session.grid) {
-            const rows = session.grid.split('\n').map((row: string) => row.trim().split(' '))
-            const height = rows.length
-            const width = rows[0].length
-            const newState = createEmptyState(height, width)
-
-            const cached = this.cache.get(sessionId)
-            if (cached) cached.state = newState
-            return newState
-          } else {
-            throw new Error('Cannot initialize session')
-          }
-        })().finally(() => {
-          this.pendingInits.delete(sessionId)
-        })
-        this.pendingInits.set(sessionId, initPromise)
-      }
-
-      try {
-        state = await initPromise
-      } catch (err) {
-        return
-      }
-    }
+    const state = await this.ensureStateInitialized(sessionId, loaded)
+    if (!state) return
 
     let changed = false
     for (const { r, c, value } of updates) {
-      if (state && state[r] !== undefined) {
-        state[r] = setCharAt(state[r], c, value || ' ')
+      if (r >= 0 && r < state.length && c >= 0 && c < 100) {
+        state[r] = setCharAt(state[r]!, c, value || ' ')
         changed = true
       }
     }
@@ -637,19 +674,28 @@ export class SessionService {
       const cached = this.cache.get(sessionId)
       if (cached) {
         cached.dirty = true
+        cached.version++
         this.scheduleSave(sessionId)
       }
     }
   }
 
   static async getSessionWithPuzzle(sessionId: string) {
-    const session: any = await db('puzzle_sessions').where({ session_id: sessionId }).first()
+    const session = await db
+      .selectFrom('puzzle_sessions')
+      .selectAll()
+      .where('session_id', '=', sessionId)
+      .executeTakeFirst()
 
     if (!session) {
       return null
     }
 
-    const puzzle: any = await db('puzzles').where({ id: session.puzzle_id }).first()
+    const puzzle: any = await db
+      .selectFrom('puzzles')
+      .selectAll()
+      .where('id', '=', session.puzzle_id)
+      .executeTakeFirst()
 
     if (!puzzle) {
       return null
@@ -698,10 +744,21 @@ export class SessionService {
   }
 
   static async updateSessionState(sessionId: string, state: any): Promise<boolean> {
-    // legacy direct update
+    const existing = await this.getCachedOrLoad(sessionId)
+    if (!existing) {
+      return false
+    }
+
     const migratedState = migrateLegacyState(state)
-    // Update cache
-    this.setCache(sessionId, { state: migratedState, lastAccess: Date.now(), dirty: true })
+    const cached = this.cache.get(sessionId)
+    if (cached) {
+      cached.state = migratedState
+      cached.lastAccess = Date.now()
+      cached.dirty = true
+      cached.version++
+    } else {
+      this.setCache(sessionId, { state: migratedState, lastAccess: Date.now(), dirty: true, version: 1 })
+    }
     this.scheduleSave(sessionId)
     return true
   }
@@ -715,11 +772,12 @@ export class SessionService {
     const allUserIds = [userId, ...friendIds]
 
     // Query sessions
-    const sessions = await db('puzzle_sessions')
-      .join('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
+    const sessions = await db
+      .selectFrom('puzzle_sessions')
+      .innerJoin('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
       .leftJoin('users', 'puzzle_sessions.user_id', 'users.id')
-      .whereIn('puzzle_sessions.user_id', allUserIds)
-      .select(
+      .where('puzzle_sessions.user_id', 'in', allUserIds)
+      .select([
         'puzzle_sessions.session_id',
         'puzzle_sessions.state',
         'puzzle_sessions.is_complete',
@@ -729,15 +787,16 @@ export class SessionService {
         'puzzles.id as puzzle_id',
         'puzzles.grid',
         'puzzles.letter_count',
-      )
+      ])
       .orderBy('puzzle_sessions.updated_at', 'desc')
+      .execute()
 
     // Calculate completion percentage for each
-    return sessions.map((s: any) => {
+    return sessions.map((s) => {
       // Only use the in-memory cache if it has unsaved (dirty) edits.
       // Otherwise read from the DB so that the HomePage reflects the
       // persisted truth (important after DB migrations/manual fixes).
-      const cached = this.cache.get(s.session_id)
+      const cached = this.cache.get(s.session_id!)
       let state: string[]
       if (cached && cached.dirty) {
         state = cached.state
@@ -772,7 +831,8 @@ export class SessionService {
   }
 
   /**
-   * Record word attribution (first correct completion wins)
+   * Record word attribution (first correct completion wins).
+   * Serialized per sessionId to prevent read-modify-write races.
    */
   static async recordWordAttribution(
     sessionId: string,
@@ -780,41 +840,55 @@ export class SessionService {
     userId: number | null,
     username: string,
   ): Promise<boolean> {
-    const session = await db('puzzle_sessions').where({ session_id: sessionId }).first()
+    const prev = this.pendingAttributions.get(sessionId) ?? Promise.resolve()
+    const next = prev.then(async () => {
+      const session = await db
+        .selectFrom('puzzle_sessions')
+        .select('attributions')
+        .where('session_id', '=', sessionId)
+        .executeTakeFirst()
 
-    if (!session) {
-      return false
-    }
+      if (!session) {
+        return false
+      }
 
-    // Parse existing attributions
-    let attributions: Record<string, any> = {}
-    try {
-      attributions = JSON.parse(session.attributions || '{}')
-    } catch (e) {
-      console.error('Failed to parse attributions', e)
-    }
+      let attributions: Record<string, any> = {}
+      try {
+        attributions = JSON.parse(session.attributions || '{}')
+      } catch (e) {
+        console.error('Failed to parse attributions', e)
+      }
 
-    // Check if already claimed
-    if (attributions[clueKey]) {
-      return false // Already attributed
-    }
+      if (attributions[clueKey]) {
+        return false // Already attributed
+      }
 
-    // Add attribution
-    attributions[clueKey] = {
-      userId,
-      username,
-      timestamp: new Date().toISOString(),
-    }
+      attributions[clueKey] = {
+        userId,
+        username,
+        timestamp: new Date().toISOString(),
+      }
 
-    // Update DB
-    await db('puzzle_sessions')
-      .where({ session_id: sessionId })
-      .update({
-        attributions: JSON.stringify(attributions),
-        updated_at: new Date().toISOString(),
-      })
+      await db
+        .updateTable('puzzle_sessions')
+        .set({
+          attributions: JSON.stringify(attributions),
+          updated_at: new Date().toISOString(),
+        })
+        .where('session_id', '=', sessionId)
+        .execute()
 
-    return true // Successfully claimed
+      return true
+    })
+
+    const tracked = next.catch(() => false).finally(() => {
+      if (this.pendingAttributions.get(sessionId) === tracked) {
+        this.pendingAttributions.delete(sessionId)
+      }
+    })
+    this.pendingAttributions.set(sessionId, tracked)
+
+    return next
   }
 
   /**
@@ -846,10 +920,11 @@ export class SessionService {
   // Admin methods
   static async getAllSessionsWithDetails() {
     try {
-      const sessions = await db('puzzle_sessions')
+      const sessions = await db
+        .selectFrom('puzzle_sessions')
         .leftJoin('users', 'puzzle_sessions.user_id', 'users.id')
         .leftJoin('puzzles', 'puzzle_sessions.puzzle_id', 'puzzles.id')
-        .select(
+        .select([
           'puzzle_sessions.session_id',
           'puzzle_sessions.state',
           'puzzle_sessions.user_id',
@@ -859,8 +934,9 @@ export class SessionService {
           'puzzle_sessions.updated_at',
           'users.username',
           'puzzles.title as puzzle_title',
-        )
+        ])
         .orderBy('puzzle_sessions.created_at', 'desc')
+        .execute()
 
       return sessions.map((s) => {
         let filled_letters = 0
@@ -895,7 +971,10 @@ export class SessionService {
     }
 
     // Delete from database
-    const count = await db('puzzle_sessions').where({ session_id: sessionId }).del()
-    return count > 0
+    const result = await db
+      .deleteFrom('puzzle_sessions')
+      .where('session_id', '=', sessionId)
+      .executeTakeFirst()
+    return Number(result.numDeletedRows) > 0
   }
 }

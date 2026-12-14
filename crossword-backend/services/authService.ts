@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
-import db from '@/db-knex'
+import { db } from '../kysely/db'
 import { JWT_SECRET } from '../config'
 
 export class AuthService {
@@ -8,17 +8,29 @@ export class AuthService {
     username: string,
     password: string,
   ): Promise<{ token: string; user: { id: number; username: string; isAdmin: boolean } }> {
-    const existingUser = await db('users').where({ username }).first()
+    const existingUser = await db
+      .selectFrom('users')
+      .select('id')
+      .where('username', '=', username)
+      .executeTakeFirst()
     if (existingUser) {
       throw new Error('Username already exists')
     }
 
     const hashedPassword = await bcrypt.hash(password, 10)
-    const [id] = await db('users').insert({
-      username,
-      password_hash: hashedPassword,
-      is_admin: false,
-    })
+    let id: number | undefined
+    try {
+      const inserted = await db
+        .insertInto('users')
+        .values({ username, password_hash: hashedPassword, is_admin: 0 })
+        .executeTakeFirst()
+      id = inserted.insertId === undefined ? undefined : Number(inserted.insertId)
+    } catch (err: any) {
+      if (String(err?.code).startsWith('SQLITE_CONSTRAINT') || /UNIQUE constraint failed/i.test(String(err?.message))) {
+        throw new Error('Username already exists')
+      }
+      throw err
+    }
 
     if (!id) {
       throw new Error('Failed to create user')
@@ -32,7 +44,11 @@ export class AuthService {
     username: string,
     password: string,
   ): Promise<{ token: string; user: { id: number; username: string; isAdmin: boolean } }> {
-    const user = await db('users').where({ username }).first()
+    const user = await db
+      .selectFrom('users')
+      .selectAll()
+      .where('username', '=', username)
+      .executeTakeFirst()
     if (!user) {
       throw new Error('Invalid credentials')
     }

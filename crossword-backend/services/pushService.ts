@@ -1,5 +1,5 @@
 import webpush from 'web-push'
-import db from '../db-knex'
+import { db } from '../kysely/db'
 
 // Configure web-push with VAPID keys
 const vapidPublicKey = process.env.VAPID_PUBLIC_KEY
@@ -40,21 +40,24 @@ export class PushService {
     const { endpoint, keys } = subscription
 
     // Upsert subscription (one per user per session)
-    await db('session_push_subscriptions')
-      .insert({
+    await db
+      .insertInto('session_push_subscriptions')
+      .values({
         session_id: sessionId,
         user_id: userId,
         endpoint,
         p256dh: keys.p256dh,
         auth: keys.auth,
       })
-      .onConflict(['session_id', 'user_id'])
-      .merge({
-        endpoint,
-        p256dh: keys.p256dh,
-        auth: keys.auth,
-        last_notified_at: null, // Reset cooldown on resubscribe
-      })
+      .onConflict((oc) =>
+        oc.columns(['session_id', 'user_id']).doUpdateSet({
+          endpoint,
+          p256dh: keys.p256dh,
+          auth: keys.auth,
+          last_notified_at: null, // Reset cooldown on resubscribe
+        }),
+      )
+      .execute()
 
     console.log(`[Push] User ${userId} subscribed to session ${sessionId}`)
   }
@@ -63,9 +66,11 @@ export class PushService {
    * Unsubscribe a user from push notifications for a session
    */
   static async unsubscribeFromSession(sessionId: string, userId: number): Promise<void> {
-    await db('session_push_subscriptions')
-      .where({ session_id: sessionId, user_id: userId })
-      .del()
+    await db
+      .deleteFrom('session_push_subscriptions')
+      .where('session_id', '=', sessionId)
+      .where('user_id', '=', userId)
+      .execute()
 
     console.log(`[Push] User ${userId} unsubscribed from session ${sessionId}`)
   }
@@ -74,9 +79,12 @@ export class PushService {
    * Check if a user is subscribed to a session
    */
   static async isSubscribed(sessionId: string, userId: number): Promise<boolean> {
-    const subscription = await db('session_push_subscriptions')
-      .where({ session_id: sessionId, user_id: userId })
-      .first()
+    const subscription = await db
+      .selectFrom('session_push_subscriptions')
+      .select('id')
+      .where('session_id', '=', sessionId)
+      .where('user_id', '=', userId)
+      .executeTakeFirst()
 
     return !!subscription
   }
@@ -102,10 +110,11 @@ export class PushService {
     try {
       const direction = clueKey.endsWith('-across') ? 'across' : 'down'
       const number = parseInt(clueKey.replace(/-(?:across|down)$/, ''))
-      const sessionRow = await db('puzzle_sessions')
-        .where('session_id', sessionId)
+      const sessionRow = await db
+        .selectFrom('puzzle_sessions')
         .select('puzzle_id')
-        .first()
+        .where('session_id', '=', sessionId)
+        .executeTakeFirst()
       if (sessionRow) {
         const { getCorrectAnswersStructure, rot13 } = await import('../utils/answerChecker')
         const { puzzleAnswers } = await getCorrectAnswersStructure(sessionRow.puzzle_id)
@@ -123,25 +132,27 @@ export class PushService {
       : `${claimingUsername} solved ${clueKey} in "${puzzleTitle}"`
 
     const now = new Date()
-    const cooldownThreshold = new Date(now.getTime() - NOTIFICATION_COOLDOWN_MS)
+    const cooldownThresholdIso = new Date(now.getTime() - NOTIFICATION_COOLDOWN_MS).toISOString()
 
     console.log(`[Push] Notifying subscribers for session ${sessionId} (word claimed)`)
 
     // Get all subscriptions for this session
     // - Exclude the user who made the claim
     // - Only include subscriptions where last_notified_at is null or > 20 mins ago
-    let subscriptionsQuery = db('session_push_subscriptions')
-      .where('session_id', sessionId)
-      .where(function () {
-        this.whereNull('last_notified_at').orWhere('last_notified_at', '<', cooldownThreshold)
-      })
+    let subscriptionsQuery = db
+      .selectFrom('session_push_subscriptions')
+      .selectAll()
+      .where('session_id', '=', sessionId)
+      .where((eb) =>
+        eb.or([eb('last_notified_at', 'is', null), eb('last_notified_at', '<', cooldownThresholdIso)]),
+      )
 
     // Exclude the claiming user if they have a userId
     if (claimingUserId) {
-      subscriptionsQuery = subscriptionsQuery.whereNot('user_id', claimingUserId)
+      subscriptionsQuery = subscriptionsQuery.where('user_id', '!=', claimingUserId)
     }
 
-    const subscriptions = await subscriptionsQuery.select('*')
+    const subscriptions = await subscriptionsQuery.execute()
 
     if (subscriptions.length === 0) {
       console.log(`[Push] No eligible subscribers for session ${sessionId}`)
@@ -171,16 +182,18 @@ export class PushService {
         )
 
         // Update last_notified_at to now
-        await db('session_push_subscriptions')
-          .where({ id: sub.id })
-          .update({ last_notified_at: now.toISOString() })
+        await db
+          .updateTable('session_push_subscriptions')
+          .set({ last_notified_at: now.toISOString() })
+          .where('id', '=', sub.id)
+          .execute()
 
         console.log(`[Push] Notification sent to user ${sub.user_id} for session ${sessionId}`)
       } catch (error: any) {
         // Handle expired/invalid subscriptions
         if (error.statusCode === 404 || error.statusCode === 410) {
           console.log(`[Push] Removing expired subscription for user ${sub.user_id} in session ${sessionId}`)
-          await db('session_push_subscriptions').where({ id: sub.id }).del()
+          await db.deleteFrom('session_push_subscriptions').where('id', '=', sub.id).execute()
         } else {
           console.error(`[Push] Notification error for user ${sub.user_id}:`, error)
         }
@@ -192,18 +205,22 @@ export class PushService {
    * Get all subscriptions for a session (for admin/debugging)
    */
   static async getSessionSubscriptions(sessionId: string) {
-    return db('session_push_subscriptions')
-      .where({ session_id: sessionId })
-      .select('user_id', 'last_notified_at', 'created_at')
+    return db
+      .selectFrom('session_push_subscriptions')
+      .select(['user_id', 'last_notified_at', 'created_at'])
+      .where('session_id', '=', sessionId)
+      .execute()
   }
 
   /**
    * Clean up all subscriptions for a user (called on account deletion)
    */
   static async removeAllUserSubscriptions(userId: number): Promise<void> {
-    const count = await db('session_push_subscriptions')
-      .where({ user_id: userId })
-      .del()
+    const result = await db
+      .deleteFrom('session_push_subscriptions')
+      .where('user_id', '=', userId)
+      .executeTakeFirst()
+    const count = Number(result.numDeletedRows)
 
     console.log(`[Push] Removed ${count} subscriptions for deleted user ${userId}`)
   }

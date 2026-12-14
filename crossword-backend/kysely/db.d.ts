@@ -18,6 +18,8 @@ export interface ClueExplanations {
   explanation_json: string;
   id: Generated<number>;
   puzzle_id: number;
+  verified: Generated<number | null>;
+  verified_at: string | null;
 }
 
 export interface ExplanationBatches {

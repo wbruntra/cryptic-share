@@ -52,6 +52,7 @@ puzzles.get('/', async (c) => {
 
 // GET /api/puzzles/missing-clues
 puzzles.get('/missing-clues', async (c) => {
+  requireAdmin(c)
   try {
     const rows = await PuzzleService.getPuzzlesMissingClues()
     return c.json(rows)
@@ -63,10 +64,13 @@ puzzles.get('/missing-clues', async (c) => {
 
 // GET /api/puzzles/:id
 puzzles.get('/:id', async (c) => {
-  const id = c.req.param('id')
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new HTTPException(400, { message: 'Invalid puzzle ID' })
+  }
 
   try {
-    const puzzle = await PuzzleService.getPuzzleById(Number(id))
+    const puzzle = await PuzzleService.getPuzzleById(id)
 
     if (puzzle) {
       return c.json(puzzle)
@@ -103,12 +107,15 @@ puzzles.post('/', async (c) => {
 // PUT /api/puzzles/:id
 puzzles.put('/:id', async (c) => {
   requireAdmin(c)
-  const id = c.req.param('id')
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new HTTPException(400, { message: 'Invalid puzzle ID' })
+  }
   const body = await c.req.json().catch(() => ({}))
   const { grid, clues, title, answers } = body
 
   try {
-    const result = await PuzzleService.updatePuzzle(Number(id), {
+    const result = await PuzzleService.updatePuzzle(id, {
       grid,
       clues,
       title,
@@ -134,10 +141,13 @@ puzzles.put('/:id', async (c) => {
 // DELETE /api/puzzles/:id
 puzzles.delete('/:id', async (c) => {
   requireAdmin(c)
-  const id = c.req.param('id')
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new HTTPException(400, { message: 'Invalid puzzle ID' })
+  }
 
   try {
-    const deleted = await PuzzleService.deletePuzzle(Number(id))
+    const deleted = await PuzzleService.deletePuzzle(id)
 
     if (!deleted) {
       throw new HTTPException(404, { message: 'Puzzle not found' })
