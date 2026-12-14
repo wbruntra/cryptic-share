@@ -1,13 +1,11 @@
 import type { Knex } from 'knex'
 import path from 'path'
-import { fileURLToPath } from 'url'
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
+import { BACKEND_DIR } from './paths.ts'
 
 const unifiedConfig = {
   client: 'sqlite3',
   connection: {
-    filename: path.join(__dirname, 'crossword.db'),
+    filename: path.join(BACKEND_DIR, 'crossword.db'),
   },
   useNullAsDefault: true,
 }
@@ -16,7 +14,7 @@ const config: { [key: string]: Knex.Config } = {
   development: {
     client: 'sqlite3',
     connection: {
-      filename: path.join(__dirname, 'crossword.db'),
+      filename: path.join(BACKEND_DIR, 'crossword.db'),
     },
     useNullAsDefault: true,
   },
@@ -33,7 +31,7 @@ const config: { [key: string]: Knex.Config } = {
     useNullAsDefault: true,
     migrations: {
       tableName: 'knex_migrations',
-      directory: path.join(__dirname, 'migrations'),
+      directory: path.join(BACKEND_DIR, 'migrations'),
       extension: 'ts',
     },
   },

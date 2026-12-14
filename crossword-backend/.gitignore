@@ -39,3 +39,5 @@ batch_input_*
 images/*
 
 ddl
+# ahead-of-time compiled executable (bun run build:aot)
+/server

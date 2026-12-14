@@ -5,6 +5,7 @@
   "private": true,
   "scripts": {
     "start": "bun run bin/server.ts",
+    "build:aot": "bun run scripts/build-aot.ts",
     "dev": "portless crossword-backend bun --watch bin/server.ts",
     "migrate:make": "knex migrate:make -x ts",
     "migrate:latest": "knex migrate:latest",
