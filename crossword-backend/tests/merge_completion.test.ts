@@ -10,13 +10,14 @@ describe('Session Reconciliation Completion', () => {
     await db('users').del()
 
     // Create a dummy puzzle with explicit letter_count
-    // Grid: 'A B' (3 chars, 2 letters)
+    // 1-across is "AB" (answers are stored ROT13)
     await db('puzzles').insert({
       id: 1,
       title: 'Test Puzzle',
-      grid: 'A B', 
+      grid: 'N W',
       letter_count: 2,
       clues: JSON.stringify({ across: [], down: [] }),
+      answers_encrypted: JSON.stringify({ across: [{ number: 1, answer: 'NO' }], down: [] }),
     })
 
     // Create a dummy user
@@ -43,9 +44,9 @@ describe('Session Reconciliation Completion', () => {
 
     // 2. Create Anonymous Session: Complete
     const anonSessionId = await SessionService.createOrResetSession(null, 1, anonymousId)
-    // Fill 'A' and 'B' (at indices 0 and 2)
+    // Solve the only word
     await SessionService.updateCell(anonSessionId, 0, 0, 'A')
-    await SessionService.updateCell(anonSessionId, 0, 2, 'B')
+    await SessionService.updateCell(anonSessionId, 0, 1, 'B')
     
     // Wait for debounce/save to ensure anon session is marked complete in DB
     // (Though sync uses current state, ensuring it's valid is good)
@@ -65,7 +66,6 @@ describe('Session Reconciliation Completion', () => {
     
     // Verify state is merged correctly
     const state = JSON.parse(userSession.state)
-    expect(state[0][0]).toBe('A')
-    expect(state[0][2]).toBe('B')
+    expect(state).toEqual(['AB'])
   })
 })

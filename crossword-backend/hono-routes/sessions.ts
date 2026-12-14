@@ -177,10 +177,11 @@ sessions.post('/:sessionId/check', async (c) => {
 })
 
 // POST /api/sessions/:sessionId/hint - Get hint
+// A hint is private to the player asking: never save it to the session or broadcast it.
 sessions.post('/:sessionId/hint', async (c) => {
   const sessionId = c.req.param('sessionId')
   const body = await c.req.json().catch(() => ({}))
-  const { type, target, dryRun } = body
+  const { type, target } = body
 
   if (!type || !target) {
     throw new HTTPException(400, { message: 'Missing type or target' })
@@ -204,7 +205,8 @@ sessions.post('/:sessionId/hint', async (c) => {
     let valueToReveal = ''
 
     if (type === 'letter') {
-      const { r, c } = target
+      // not `c`: that is the request context
+      const { r, c: col } = target
       const grid = puzzle.grid.split('\n').map((row: string) => row.trim().split(' ') as any[])
       const metadata = extractClueMetadata(grid)
 
@@ -214,7 +216,7 @@ sessions.post('/:sessionId/hint', async (c) => {
         let cc = item.col
         let index = 0
         while (cr < grid.length && cc < grid[0].length && grid[cr][cc] !== 'B') {
-          if (cr === r && cc === c) {
+          if (cr === r && cc === col) {
             const list = puzzleAnswers[item.direction]
             const answerEntry = list?.find((a: any) => a.number === item.number)
             if (answerEntry) {
@@ -236,14 +238,6 @@ sessions.post('/:sessionId/hint', async (c) => {
       if (!found) {
         throw new HTTPException(404, { message: 'Answer not found for this cell' })
       }
-
-      if (dryRun) {
-        return c.json({ success: true, value: valueToReveal })
-      }
-
-      await SessionService.updateCell(sessionId, r, c, valueToReveal)
-      const senderId = c.req.query('socketId') || 'REST_API'
-      await Broadcaster.broadcastCellUpdate(sessionId, r, c, valueToReveal, senderId)
     } else if (type === 'word') {
       const { number, direction } = target
       const list = puzzleAnswers[direction]
@@ -257,34 +251,6 @@ sessions.post('/:sessionId/hint', async (c) => {
         .toUpperCase()
         .replace(/[^A-Z]/g, '')
       valueToReveal = decrypted
-
-      const grid = puzzle.grid.split('\n').map((row: string) => row.trim().split(' ') as any[])
-      const metadata = extractClueMetadata(grid)
-      const clueInfo = metadata.find((m) => m.number === number && m.direction === direction)
-
-      if (!clueInfo) {
-        throw new HTTPException(404, { message: 'Clue not found in grid' })
-      }
-
-      let r = clueInfo.row
-      let cc = clueInfo.col
-
-      if (dryRun) {
-        return c.json({ success: true, value: valueToReveal })
-      }
-
-      const cellUpdates: Array<{ r: number; c: number; value: string }> = []
-      for (let i = 0; i < decrypted.length; i++) {
-        cellUpdates.push({ r, c: cc, value: decrypted[i] || '' })
-        if (direction === 'across') cc++
-        else r++
-      }
-
-      await SessionService.updateCells(sessionId, cellUpdates)
-      const senderId = c.req.query('socketId') || 'REST_API'
-      for (const update of cellUpdates) {
-        await Broadcaster.broadcastCellUpdate(sessionId, update.r, update.c, update.value, senderId)
-      }
     } else {
       throw new HTTPException(400, { message: 'Invalid hint type' })
     }
