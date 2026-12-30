@@ -55,6 +55,20 @@
   /* JS-updated viewport vars (see useViewportCssVars) */
   --app-height: 100vh;
   --app-width: 100vw;
+
+  /* Space to keep clear at the top of the screen (status bar) */
+  --top-inset: env(safe-area-inset-top, 0px);
+}
+
+/* Installed on an iPad/iPhone home screen: iOS blurs whatever sits at the top of the page,
+   sometimes while reporting no safe-area inset, so always reserve some room.
+   (-webkit-touch-callout is only supported by iOS/iPadOS.) */
+@supports (-webkit-touch-callout: none) {
+  @media (display-mode: standalone) {
+    :root {
+      --top-inset: max(env(safe-area-inset-top, 0px), 24px);
+    }
+  }
 }
 
 /* Dark theme. data-theme is always set before first paint (index.html), defaulting to the

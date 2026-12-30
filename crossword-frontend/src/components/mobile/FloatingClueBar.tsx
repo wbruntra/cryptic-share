@@ -18,6 +18,7 @@ export function FloatingClueBar({ clue, direction, onTap, onDismiss }: FloatingC
     <div
       className="
                 fixed top-0 left-0 right-0 z-50
+                pt-[var(--top-inset)]
                 bg-primary text-white
                 shadow-md
                 flex items-stretch
