@@ -60,7 +60,11 @@ const BLOCK = 0
 const LETTER = 1
 
 function normalizeAnswerLetters(answer: string): string {
-  return answer.toUpperCase().replace(/[^A-Z0-9]/g, '')
+  return answer
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
 }
 
 function parseLengthFromClue(clue: string): number | null {
@@ -183,19 +187,22 @@ function buildGridFromState(
   width: number,
   height: number,
   boardKind: Int8Array,
-  startIndices: Set<number>,
 ): CellType[][] {
+  const isLetter = (r: number, c: number): boolean => {
+    if (r < 0 || r >= height || c < 0 || c >= width) return false
+    return boardKind[rowColToIndex(r, c, width)] === LETTER
+  }
+
   const grid: CellType[][] = []
   for (let r = 0; r < height; r++) {
     const row: CellType[] = []
     for (let c = 0; c < width; c++) {
-      const idx = rowColToIndex(r, c, width)
-      if (boardKind[idx] === BLOCK || boardKind[idx] === UNKNOWN) {
+      if (!isLetter(r, c)) {
         row.push('B')
-      } else if (startIndices.has(idx)) {
-        row.push('N')
       } else {
-        row.push('W')
+        const startsAcross = !isLetter(r, c - 1) && isLetter(r, c + 1)
+        const startsDown = !isLetter(r - 1, c) && isLetter(r + 1, c)
+        row.push(startsAcross || startsDown ? 'N' : 'W')
       }
     }
     grid.push(row)
@@ -208,7 +215,9 @@ function validateConstructedGrid(
   specs: NumberSpec[],
   expectedAcross: Map<number, DirectionSpec>,
   expectedDown: Map<number, DirectionSpec>,
+  chosenCandidates: Map<number, number>,
 ): boolean {
+  const width = grid[0]?.length ?? 0
   const metadata = extractClueMetadata(grid)
 
   const byAcross = new Map<number, { row: number; col: number }>()
@@ -230,7 +239,7 @@ function validateConstructedGrid(
     let length = 0
     let r = row
     let c = col
-    while (r < grid.length && c < grid[0]!.length && grid[r]![c] !== 'B') {
+    while (r < grid.length && c < width && grid[r]![c] !== 'B') {
       length++
       if (direction === 'across') c++
       else r++
@@ -239,15 +248,18 @@ function validateConstructedGrid(
   }
 
   for (const spec of specs) {
+    const expectedIndex = chosenCandidates.get(spec.number)
     if (spec.across) {
       const pos = byAcross.get(spec.number)
       if (!pos) return false
+      if (rowColToIndex(pos.row, pos.col, width) !== expectedIndex) return false
       const len = measureLength(pos.row, pos.col, 'across')
       if (len !== spec.across.length) return false
     }
     if (spec.down) {
       const pos = byDown.get(spec.number)
       if (!pos) return false
+      if (rowColToIndex(pos.row, pos.col, width) !== expectedIndex) return false
       const len = measureLength(pos.row, pos.col, 'down')
       if (len !== spec.down.length) return false
     }
@@ -339,6 +351,7 @@ function checkPlacement(
   height: number,
   cellIndex: number,
   spec: NumberSpec,
+  checkReadingOrderAdjacency = false,
 ): boolean {
   // 1. Check start cell
   if (!canSetLetter(state, cellIndex)) return false
@@ -363,7 +376,25 @@ function checkPlacement(
       const idx = rowColToIndex(row, col + i, width)
       const char = answerLetters?.[i]
       if (!canSetLetter(state, idx, char)) return false
+      // Because all cells with index < cellIndex are finalized when placing the current spec,
+      // turning an UNKNOWN cell into a LETTER beneath an existing LETTER would create an
+      // unnumbered vertical run starting above this row.
+      if (
+        checkReadingOrderAdjacency &&
+        state.boardKind[idx] === UNKNOWN &&
+        row > 0 &&
+        state.boardKind[rowColToIndex(row - 1, col + i, width)] === LETTER
+      ) {
+        return false
+      }
     }
+  } else if (
+    checkReadingOrderAdjacency &&
+    col + 1 < width &&
+    state.boardKind[rowColToIndex(row, col + 1, width)] === LETTER &&
+    (col === 0 || state.boardKind[rowColToIndex(row, col - 1, width)] !== LETTER)
+  ) {
+    return false
   }
 
   // 3. Check Down
@@ -385,6 +416,21 @@ function checkPlacement(
       const char = answerLetters?.[i]
       if (!canSetLetter(state, idx, char)) return false
     }
+    if (
+      checkReadingOrderAdjacency &&
+      state.boardKind[cellIndex] === UNKNOWN &&
+      col > 0 &&
+      state.boardKind[rowColToIndex(row, col - 1, width)] === LETTER
+    ) {
+      return false
+    }
+  } else if (
+    checkReadingOrderAdjacency &&
+    row + 1 < height &&
+    state.boardKind[rowColToIndex(row + 1, col, width)] === LETTER &&
+    (row === 0 || state.boardKind[rowColToIndex(row - 1, col, width)] !== LETTER)
+  ) {
+    return false
   }
 
   return true
@@ -503,13 +549,16 @@ export function constructGridFromAnswerKey(
 
     if (specIndex >= specs.length) {
       completeAssignmentsChecked++
-      const grid = buildGridFromState(
-        input.width,
-        input.height,
-        currentState.boardKind,
-        new Set(currentState.chosenCandidates.values()),
-      )
-      if (validateConstructedGrid(grid, specs, expectedAcross, expectedDown)) {
+      const grid = buildGridFromState(input.width, input.height, currentState.boardKind)
+      if (
+        validateConstructedGrid(
+          grid,
+          specs,
+          expectedAcross,
+          expectedDown,
+          currentState.chosenCandidates,
+        )
+      ) {
         return currentState
       }
       return null
@@ -534,7 +583,7 @@ export function constructGridFromAnswerKey(
       candidatePlacementsChecked++
 
       // 1. Check if placement is valid on CURRENT board
-      if (!checkPlacement(currentState, input.width, input.height, cellIndex, spec)) {
+      if (!checkPlacement(currentState, input.width, input.height, cellIndex, spec, true)) {
         continue
       }
 
@@ -624,12 +673,7 @@ export function constructGridFromAnswerKey(
     }
   }
 
-  const grid = buildGridFromState(
-    input.width,
-    input.height,
-    solvedState.boardKind,
-    new Set(solvedState.chosenCandidates.values()),
-  )
+  const grid = buildGridFromState(input.width, input.height, solvedState.boardKind)
 
   return {
     success: true,
